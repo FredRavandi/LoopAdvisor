@@ -53,6 +53,15 @@ impl ControlAction {
             ControlAction::Direct => pv - sp,
         }
     }
+
+    /// The sign that turns SP − PV into the error: +1 for reverse, −1 for
+    /// direct action.
+    pub fn sign(self) -> f64 {
+        match self {
+            ControlAction::Reverse => 1.0,
+            ControlAction::Direct => -1.0,
+        }
+    }
 }
 
 /// Loop mode, reduced to what the analysis needs.

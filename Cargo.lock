@@ -255,6 +255,12 @@ version = "0.1.0"
 [[package]]
 name = "lt-ident"
 version = "0.1.0"
+dependencies = [
+ "approx",
+ "lt-core",
+ "lt-sim",
+ "thiserror",
+]
 
 [[package]]
 name = "lt-report"
@@ -273,6 +279,13 @@ dependencies = [
 [[package]]
 name = "lt-tuning"
 version = "0.1.0"
+dependencies = [
+ "approx",
+ "lt-core",
+ "lt-sim",
+ "proptest",
+ "thiserror",
+]
 
 [[package]]
 name = "memchr"

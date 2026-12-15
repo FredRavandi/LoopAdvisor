@@ -1,13 +1,20 @@
 //! Process models, controller emulation and closed-loop simulation.
 //!
 //! This crate is pure: no I/O, no threads, no global state, and seeded random
-//! numbers only. M0 provides a first-order-plus-dead-time process and an
-//! ideal PI controller, enough for the simulated data source. The Logix PID,
-//! PIDE and PPID emulations follow in M1.
+//! numbers only. Signals are in % of span throughout.
 
+pub mod closed_loop;
+pub mod complex;
+pub mod controller;
+pub mod disturbance;
 pub mod error;
 pub mod fopdt;
+pub mod linalg;
+pub mod logix;
+pub mod measurement;
+pub mod metrics;
 pub mod noise;
 pub mod pi;
+pub mod process;
 
 pub use error::SimError;

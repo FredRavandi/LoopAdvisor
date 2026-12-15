@@ -24,9 +24,9 @@
 //!
 //! Assumptions: Δt is constant; the output is read at sample instants.
 
-use crate::error::{SimError, require};
+use crate::error::SimError;
+use crate::process::{DiscreteProcess, ProcessModel};
 use lt_core::units::{PercentPerPercent, Seconds};
-use std::collections::VecDeque;
 
 /// Parameters of a FOPDT process.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,84 +39,41 @@ pub struct FopdtParams {
     pub theta: Seconds,
 }
 
-/// A FOPDT process simulated at a fixed sample period.
+impl From<FopdtParams> for ProcessModel {
+    fn from(p: FopdtParams) -> Self {
+        ProcessModel::Fopdt {
+            k: p.k,
+            tau: p.tau,
+            theta: p.theta,
+        }
+    }
+}
+
+/// A FOPDT process simulated at a fixed sample period. A thin wrapper around
+/// [`DiscreteProcess`], kept for readability where only FOPDT is meant.
 #[derive(Debug, Clone)]
 pub struct Fopdt {
-    a: f64,
-    b_old: f64,
-    b_new: f64,
-    /// Inputs u[n−d−1] … u[n], oldest first; length d + 2.
-    history: VecDeque<f64>,
-    y: f64,
-    y0: f64,
-    u0: f64,
+    inner: DiscreteProcess,
 }
 
 impl Fopdt {
     /// Creates the process at steady state with output `y0` and input `u0`
     /// (both in % of span). The model works on deviations from (u0, y0).
     pub fn new(params: FopdtParams, dt: Seconds, y0: f64, u0: f64) -> Result<Self, SimError> {
-        let (k, tau, theta, dt_s) = (
-            params.k.get(),
-            params.tau.get(),
-            params.theta.get(),
-            dt.get(),
-        );
-        require(k.is_finite(), "k", k, "must be finite")?;
-        require(tau.is_finite() && tau > 0.0, "tau", tau, "must be > 0")?;
-        require(
-            theta.is_finite() && theta >= 0.0,
-            "theta",
-            theta,
-            "must be >= 0",
-        )?;
-        require(dt_s.is_finite() && dt_s > 0.0, "dt", dt_s, "must be > 0")?;
-        require(
-            y0.is_finite() && u0.is_finite(),
-            "y0/u0",
-            y0 + u0,
-            "must be finite",
-        )?;
-
-        let steps = theta / dt_s;
-        // Snap values within rounding of an integer, so θ = 3·Δt is not
-        // treated as 2.9999999·Δt.
-        let rounded = steps.round();
-        let steps = if (steps - rounded).abs() < 1e-9 {
-            rounded
-        } else {
-            steps
-        };
-        let d = steps.floor() as usize;
-        let f = steps - d as f64;
-        let a = (-dt_s / tau).exp();
-        let a_1mf = (-(1.0 - f) * dt_s / tau).exp();
         Ok(Self {
-            a,
-            b_old: k * (a_1mf - a),
-            b_new: k * (1.0 - a_1mf),
-            history: VecDeque::from(vec![0.0; d + 2]),
-            y: 0.0,
-            y0,
-            u0,
+            inner: DiscreteProcess::new(&params.into(), dt, y0, u0)?,
         })
     }
 
     /// Current output y[n] in % of span.
     pub fn output(&self) -> f64 {
-        self.y0 + self.y
+        self.inner.output()
     }
 
     /// Applies input u[n] (% of span) for one sample period and returns
     /// y[n+1].
     pub fn step(&mut self, u: f64) -> f64 {
-        self.history.pop_front();
-        self.history.push_back(u - self.u0);
-        // history[0] = u[n−d−1], history[1] = u[n−d].
-        let u_old = self.history.front().copied().unwrap_or(0.0);
-        let u_new = self.history.get(1).copied().unwrap_or(0.0);
-        self.y = self.a * self.y + self.b_old * u_old + self.b_new * u_new;
-        self.output()
+        self.inner.step(u)
     }
 }
 

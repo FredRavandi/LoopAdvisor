@@ -34,3 +34,11 @@ todo = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The identification acceptance tests fit hundreds of models; run tests
+# with optimisation so `cargo test` stays fast.
+[profile.test]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 2

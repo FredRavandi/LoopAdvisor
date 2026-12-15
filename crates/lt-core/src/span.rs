@@ -1,7 +1,7 @@
 //! Engineering-unit spans and percent scaling.
 
 use crate::CoreError;
-use crate::units::{Eu, Percent};
+use crate::units::{Eu, EuPerEu, Percent, PercentPerPercent};
 use serde::{Deserialize, Serialize};
 
 /// A validated engineering-unit range, `lo` = 0 % and `hi` = 100 %.
@@ -87,6 +87,18 @@ impl EuSpan {
     }
 }
 
+/// Converts a process gain from engineering units to % of span:
+/// K_% = K_EU × (CV span)/(PV span) (SPEC §12.2; VERIFY CONV-02). The same
+/// factor converts an integrating gain in EU/s per EU to %/s per %.
+pub fn gain_to_percent(k: EuPerEu, pv: EuSpan, cv: EuSpan) -> PercentPerPercent {
+    PercentPerPercent::new(k.get() * cv.width().get() / pv.width().get())
+}
+
+/// Inverse of [`gain_to_percent`]: K_EU = K_% × (PV span)/(CV span).
+pub fn gain_to_eu(k: PercentPerPercent, pv: EuSpan, cv: EuSpan) -> EuPerEu {
+    EuPerEu::new(k.get() * pv.width().get() / cv.width().get())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +141,28 @@ mod tests {
             let span = EuSpan::new(Eu::new(lo), Eu::new(lo + width)).unwrap();
             let back = span.to_percent(span.from_percent(Percent::new(pct)));
             prop_assert!((back.get() - pct).abs() <= 1e-9 * (1.0 + (lo.abs() / width)));
+        }
+    }
+
+    #[test]
+    fn gain_conversion_example() {
+        // PV 0–200 °C, CV 0–50 m³/h, K = 2 °C per m³/h → 2·50/200 = 0.5 %/%.
+        let pv = EuSpan::new(Eu::new(0.0), Eu::new(200.0)).unwrap();
+        let cv = EuSpan::new(Eu::new(0.0), Eu::new(50.0)).unwrap();
+        assert_relative_eq!(gain_to_percent(EuPerEu::new(2.0), pv, cv).get(), 0.5);
+    }
+
+    proptest! {
+        #[test]
+        fn gain_conversion_round_trip(
+            k in -1e3f64..1e3,
+            plo in -1e3f64..1e3, pw in 1e-3f64..1e4,
+            clo in -1e3f64..1e3, cw in 1e-3f64..1e4,
+        ) {
+            let pv = EuSpan::new(Eu::new(plo), Eu::new(plo + pw)).unwrap();
+            let cv = EuSpan::new(Eu::new(clo), Eu::new(clo + cw)).unwrap();
+            let back = gain_to_eu(gain_to_percent(EuPerEu::new(k), pv, cv), pv, cv).get();
+            prop_assert!((back - k).abs() <= 1e-9 * (1.0 + k.abs()));
         }
     }
 }

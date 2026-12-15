@@ -167,6 +167,13 @@ unit_newtype!(
     "%/s per %"
 );
 
+unit_newtype!(
+    /// A rate of change in % of span per second, for example a CV rate
+    /// limit.
+    PercentPerSecond,
+    "% of span per second"
+);
+
 const SECONDS_PER_MINUTE: f64 = 60.0;
 
 impl From<Minutes> for Seconds {
