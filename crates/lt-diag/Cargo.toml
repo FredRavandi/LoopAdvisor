@@ -1,0 +1,12 @@
+[package]
+name = "lt-diag"
+description = "Loop diagnostics and KPIs for LoopAdvisor. Pure maths."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

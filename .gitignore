@@ -1,0 +1,37 @@
+# The GitHub repository is public. Plans, docs, notes and reference
+# material stay local (OneDrive) and are never pushed. docs/refs holds
+# copyrighted Rockwell manuals that must not be redistributed.
+plans/
+docs/
+.memory/
+handoffs/
+
+# Rust build output (should live outside OneDrive via CARGO_TARGET_DIR,
+# ignored here as a fallback)
+target/
+**/*.rs.bk
+
+# Session data, captures and reports produced by the app
+*.session/
+sessions/
+captures/
+*.jsonl
+
+# Local tooling and editor files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+.claude/settings.local.json
+
+# Secrets (none should exist, but never commit them)
+.env
+*.pfx
+*.p12
+*.pem
+*.key
+
+# cargo-deny fixture lock files
+xtask/fixtures/**/Cargo.lock

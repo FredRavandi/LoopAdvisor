@@ -1,0 +1,145 @@
+//! LoopAdvisor build and guard tasks.
+//!
+//! ```text
+//! cargo xtask check-readonly   source tripwire for the read-only guarantee
+//! cargo xtask deny-fixture     proves the cargo-deny plctag ban fires
+//! cargo xtask ci               every check in CLAUDE.md §4, stops at the first failure
+//! ```
+
+mod readonly;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn cargo() -> Command {
+    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+fn check_readonly() -> Result<(), String> {
+    let root = workspace_root();
+    let violations = readonly::check_workspace(&root).map_err(|e| e.to_string())?;
+    if violations.is_empty() {
+        println!("check-readonly: OK (no forbidden identifiers)");
+        Ok(())
+    } else {
+        for v in &violations {
+            eprintln!("{v}");
+        }
+        Err(format!(
+            "check-readonly: {} forbidden identifier(s) found",
+            violations.len()
+        ))
+    }
+}
+
+/// Runs `cargo deny check bans` on a fixture workspace and returns
+/// (success, combined output).
+fn deny_bans(fixture: &Path, config: &Path) -> Result<(bool, String), String> {
+    let out = cargo()
+        .arg("deny")
+        .arg("--manifest-path")
+        .arg(fixture.join("Cargo.toml"))
+        .arg("--config")
+        .arg(config)
+        .args(["--offline", "check", "bans"])
+        .output()
+        .map_err(|e| format!("cannot run cargo deny: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok((out.status.success(), text))
+}
+
+fn deny_fixture() -> Result<(), String> {
+    let root = workspace_root();
+    let config = root.join("deny.toml");
+    let base = root.join("xtask/fixtures/deny-ban");
+
+    let (ok, text) = deny_bans(&base.join("good"), &config)?;
+    if !ok {
+        return Err(format!(
+            "deny-fixture: plctag used only by lt-comms was rejected, but it must be allowed:\n{text}"
+        ));
+    }
+    let (ok, text) = deny_bans(&base.join("bad"), &config)?;
+    if ok {
+        return Err(
+            "deny-fixture: a crate other than lt-comms depends on plctag and cargo deny passed"
+                .into(),
+        );
+    }
+    if !text.contains("crate 'plctag") || !text.contains("banned") {
+        return Err(format!(
+            "deny-fixture: cargo deny failed, but not because of plctag:\n{text}"
+        ));
+    }
+    println!("deny-fixture: OK (plctag allowed via lt-comms, rejected elsewhere)");
+    Ok(())
+}
+
+fn run_step(name: &str, args: &[&str]) -> Result<(), String> {
+    println!("==> cargo {}", args.join(" "));
+    let status = cargo()
+        .args(args)
+        .current_dir(workspace_root())
+        .status()
+        .map_err(|e| format!("{name}: cannot start: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{name} failed ({status})"))
+    }
+}
+
+fn ci() -> Result<(), String> {
+    run_step("fmt", &["fmt", "--all", "--", "--check"])?;
+    run_step(
+        "clippy",
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run_step("test", &["test", "--workspace"])?;
+    run_step("deny", &["deny", "check"])?;
+    run_step("audit", &["audit"])?;
+    println!("==> check-readonly");
+    check_readonly()?;
+    println!("==> deny-fixture");
+    deny_fixture()?;
+    println!("ci: all checks passed");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let task = std::env::args().nth(1).unwrap_or_default();
+    let result = match task.as_str() {
+        "check-readonly" => check_readonly(),
+        "deny-fixture" => deny_fixture(),
+        "ci" => ci(),
+        _ => {
+            eprintln!("usage: cargo xtask <check-readonly | deny-fixture | ci>");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

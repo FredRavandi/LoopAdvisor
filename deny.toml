@@ -1,0 +1,51 @@
+# cargo-deny configuration. See CLAUDE.md §1.2 (layer 1) and §2.
+
+[graph]
+all-features = true
+
+[advisories]
+# Fail on vulnerabilities and on unmaintained or yanked crates.
+yanked = "deny"
+unmaintained = "all"
+
+[licenses]
+# CLAUDE.md §2: MIT, Apache-2.0, BSD or zlib. Unicode-3.0 and Unlicense were
+# approved on 2026-12-15 (DECISIONS D-006).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+# The list covers crates expected from M2 onwards; do not warn for unused entries.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own crates are unpublished (publish = false) and carry no licence yet.
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+
+# Layer 1 of the read-only guarantee: only lt-comms may depend on libplctag.
+# plctag-sys and the helper crates may only be pulled in through plctag
+# itself (whose only allowed parent is lt-comms) or by lt-comms directly.
+deny = [
+    { crate = "plctag", wrappers = ["lt-comms"], reason = "Only lt-comms may talk to a controller (CLAUDE.md §1.2)." },
+    { crate = "plctag-sys", wrappers = ["plctag", "lt-comms"], reason = "Only lt-comms may talk to a controller (CLAUDE.md §1.2)." },
+    { crate = "plctag-core", wrappers = ["plctag", "lt-comms"], reason = "Only lt-comms may talk to a controller (CLAUDE.md §1.2)." },
+    { crate = "plctag-derive", wrappers = ["plctag", "lt-comms"], reason = "Only lt-comms may talk to a controller (CLAUDE.md §1.2)." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

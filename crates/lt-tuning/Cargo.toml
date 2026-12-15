@@ -1,0 +1,12 @@
+[package]
+name = "lt-tuning"
+description = "Tuning rules, robustness analysis and Logix gain conversion for LoopAdvisor. Pure maths."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

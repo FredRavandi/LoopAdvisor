@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["lt-comms", "lt-diag-fixture"]

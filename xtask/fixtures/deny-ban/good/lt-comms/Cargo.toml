@@ -1,0 +1,8 @@
+[package]
+name = "lt-comms"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+plctag = { path = "../../plctag-stub" }

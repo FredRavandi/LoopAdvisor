@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the version; this installs it.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+
+      # fmt, clippy, tests, cargo deny, cargo audit, check-readonly and the
+      # cargo-deny ban fixture, in that order (CLAUDE.md §4).
+      - name: All checks
+        run: cargo xtask ci
+
+      - name: Release build (Windows, static CRT)
+        if: runner.os == 'Windows'
+        run: cargo build --release -p lt-gui --target x86_64-pc-windows-msvc

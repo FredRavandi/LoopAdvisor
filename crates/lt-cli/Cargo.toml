@@ -1,0 +1,19 @@
+[package]
+name = "lt-cli"
+description = "LoopAdvisor headless tool: replay, batch analysis and tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "loopadvisor-cli"
+path = "src/main.rs"
+
+[dependencies]
+lt-core.workspace = true
+lt-comms.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

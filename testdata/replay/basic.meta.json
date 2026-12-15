@@ -1,0 +1,19 @@
+{
+  "app_version": "0.1.0",
+  "controller": { "name": "Golden test controller", "catalog": "1756-L85E", "firmware": "34.011" },
+  "poll_period_s": 0.25,
+  "loops": [
+    {
+      "id": "FIC101",
+      "kind": "pide",
+      "pv_span": { "lo": 0.0, "hi": 250.0 },
+      "cv_span": { "lo": 0.0, "hi": 100.0 },
+      "form": "independent",
+      "action": "reverse",
+      "update_period": 0.25,
+      "pv_unit": "m3/h",
+      "cv_unit": "%",
+      "provenance": { "verified": false, "source": "golden test file" }
+    }
+  ]
+}

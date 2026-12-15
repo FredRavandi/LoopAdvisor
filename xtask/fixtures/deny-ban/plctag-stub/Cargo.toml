@@ -1,0 +1,9 @@
+[package]
+name = "plctag"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Stub standing in for the real plctag crate in the cargo-deny ban test. Contains no code."
+
+[lib]
+path = "src/lib.rs"
