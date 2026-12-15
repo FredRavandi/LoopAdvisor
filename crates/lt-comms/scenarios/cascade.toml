@@ -1,0 +1,30 @@
+title = "Cascade: level over flow"
+description = "Level controller LIC501 sets the setpoint of flow controller FIC502; the level integrates the controlled flow. Level setpoint step at 60 s, outflow step at 300 s."
+period_s = 0.25
+seed = 51
+
+[[loops]]
+id = "LIC501"
+description = "Tank level (outer)"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "%"
+process = { kind = "ipdt", ki_per_s = 0.004, theta_s = 1.0 }
+input_from = "FIC502"
+gains = { form = "independent", p = 2.0, i_per_min = 0.2, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 60.0, sp = 55.0 }]
+disturbances = [{ kind = "step", at_s = 300.0, size_pct = -6.0 }]
+measurement = { noise_sd_pct = 0.2, noise_tau_s = 1.0 }
+
+[[loops]]
+id = "FIC502"
+description = "Inflow (inner, cascade)"
+instruction = "ppid"
+pv_span = [0.0, 80.0]
+pv_unit = "m3/h"
+sp_from = "LIC501"
+process = { kind = "fopdt", k = 1.0, tau_s = 2.0, theta_s = 0.5 }
+gains = { form = "independent", p = 0.5, i_per_min = 15.0, d_min = 0.0 }
+initial = { cv = 50.0 }
+measurement = { noise_sd_pct = 0.5, noise_tau_s = 0.2 }

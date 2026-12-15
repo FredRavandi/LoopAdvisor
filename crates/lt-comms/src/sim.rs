@@ -1,124 +1,74 @@
-//! Built-in simulated plant: a FOPDT process under ideal PI control.
+//! Built-in simulated controller: one or more loops from a TOML scenario
+//! ([`crate::scenario`]), each a process model under an emulated Logix
+//! instruction (SPEC §6.5, §12.4).
 //!
 //! Time is simulated, not taken from the wall clock, so the same scenario and
 //! seed always produce the same samples. Each call to `read_samples` advances
 //! the simulation by one period.
+//!
+//! Each period n (t = n·Δt), for every loop in file order:
+//!
+//! ```text
+//! events at t apply (setpoint, manual/auto, manual output)
+//! SP     = local SP, or the outer loop's CV mapped onto this PV span (cascade)
+//! PV[n]  = measurement(y[n])                  noise, lag, quantisation
+//! CV[n]  = instruction(SP, PV[n])             or the manual output
+//! ```
+//!
+//! then every process advances one period with u = CV[n] + load(t), or with
+//! u = y[n] of the loop named by `input_from` plus load(t).
 
+use crate::scenario::{SimEvent, SimScenario};
 use crate::source::{ReadOnlySource, SourceError};
 use lt_core::config::{
-    ConnectionStatus, ControlAction, ControllerIdentity, EquationForm, LoopConfig, LoopId,
-    LoopKind, LoopMode, LoopSummary, Provenance, Sample, SignalId, SignalKind,
+    ConnectionStatus, ControllerIdentity, EquationForm, LoopConfig, LoopId, LoopMode, LoopSummary,
+    Provenance, Sample, SignalId, SignalKind,
 };
-use lt_core::span::EuSpan;
-use lt_core::units::{Eu, Percent, PercentPerPercent, Seconds};
-use lt_sim::fopdt::{Fopdt, FopdtParams};
-use lt_sim::noise::WhiteNoise;
-use lt_sim::pi::{IdealPi, PiParams};
+use lt_core::units::{Eu, Percent, Seconds};
+use lt_sim::controller::Controller;
+use lt_sim::disturbance::total;
+use lt_sim::logix::snapshot::emulator;
+use lt_sim::measurement::Measurement;
+use lt_sim::process::DiscreteProcess;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// A setpoint change at a given time.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SpStep {
-    /// When the change happens, from the start of the run.
-    pub at: Seconds,
-    /// New setpoint, in PV engineering units.
-    pub sp: Eu,
+/// Name of the extra signal that carries the load disturbance (% of CV span).
+pub const LOAD_SIGNAL: &str = "load";
+
+struct SimLoop {
+    process: DiscreteProcess,
+    controller: Box<dyn Controller + Send>,
+    measurement: Measurement,
+    next_event: usize,
+    sp: Eu,
+    manual: bool,
+    manual_cv: f64,
+    cv: f64,
+    pv_eu: f64,
+    load: f64,
 }
 
-/// A simulation scenario. M0 builds scenarios in code; TOML files come in M2.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SimScenario {
-    /// Scenario name.
-    pub name: String,
-    /// Loop name.
-    pub loop_id: LoopId,
-    /// Sample and controller period.
-    pub dt: Seconds,
-    /// Process model (gain in %/%).
-    pub process: FopdtParams,
-    /// Controller gain.
-    pub kc: PercentPerPercent,
-    /// Controller integral time.
-    pub ti: Seconds,
-    /// PV span.
-    pub pv_span: EuSpan,
-    /// CV span.
-    pub cv_span: EuSpan,
-    /// Initial steady-state setpoint and PV, in PV engineering units.
-    pub sp0: Eu,
-    /// Initial steady-state CV, in % of span.
-    pub cv0: Percent,
-    /// Setpoint changes.
-    pub sp_steps: Vec<SpStep>,
-    /// Measurement noise standard deviation, in PV engineering units.
-    pub noise_std: Eu,
-    /// Random seed.
-    pub seed: u64,
-}
+/// The last requested signal list and, for each signal, (loop index, kind).
+type IndexCache = Option<(Vec<SignalId>, Vec<(usize, SignalKind)>)>;
 
-impl SimScenario {
-    /// A basic flow-like loop: K = 1.2 %/%, τ = 8 s, θ = 2 s, PI with
-    /// Kc = 0.8, Ti = 8 s (closed-loop time constant about 6 s), at 250 ms,
-    /// with SP steps at 10 s and 60 s.
-    pub fn fopdt_basic() -> Result<Self, SourceError> {
-        let span = |lo: f64, hi: f64| {
-            EuSpan::new(Eu::new(lo), Eu::new(hi))
-                .map_err(|e| SourceError::InvalidConfig(e.to_string()))
-        };
-        Ok(Self {
-            name: "fopdt-basic".into(),
-            loop_id: LoopId("SIM_FIC100".into()),
-            dt: Seconds::new(0.25),
-            process: FopdtParams {
-                k: PercentPerPercent::new(1.2),
-                tau: Seconds::new(8.0),
-                theta: Seconds::new(2.0),
-            },
-            kc: PercentPerPercent::new(0.8),
-            ti: Seconds::new(8.0),
-            pv_span: span(0.0, 250.0)?,
-            cv_span: span(0.0, 100.0)?,
-            sp0: Eu::new(100.0),
-            cv0: Percent::new(40.0),
-            sp_steps: vec![
-                SpStep {
-                    at: Seconds::new(10.0),
-                    sp: Eu::new(125.0),
-                },
-                SpStep {
-                    at: Seconds::new(60.0),
-                    sp: Eu::new(110.0),
-                },
-            ],
-            noise_std: Eu::new(0.5),
-            seed: 1,
-        })
-    }
-
-    /// Looks up a built-in scenario by name.
-    pub fn by_name(name: &str) -> Result<Self, SourceError> {
-        match name {
-            "fopdt-basic" => Self::fopdt_basic(),
-            other => Err(SourceError::InvalidConfig(format!(
-                "unknown scenario '{other}' (available: fopdt-basic)"
-            ))),
-        }
-    }
-}
-
-/// A simulated controller with one loop.
-#[derive(Debug)]
+/// A simulated controller.
 pub struct SimSource {
     scenario: SimScenario,
-    plant: Fopdt,
-    controller: IdealPi,
-    noise: WhiteNoise,
+    loops: Vec<SimLoop>,
     n: u64,
-    sp: Eu,
-    cv_pct: f64,
-    pv_pct: f64,
     start: SystemTime,
     max_samples: Option<u64>,
+    /// Index lookup of the last requested signal list.
+    index_cache: IndexCache,
+}
+
+impl std::fmt::Debug for SimSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimSource")
+            .field("scenario", &self.scenario.name)
+            .field("n", &self.n)
+            .finish()
+    }
 }
 
 impl SimSource {
@@ -126,34 +76,55 @@ impl SimSource {
     /// reported for the first sample; tests pass a fixed value so output is
     /// fully deterministic.
     pub fn new(scenario: SimScenario, start: SystemTime) -> Result<Self, SourceError> {
-        let invalid = |e: lt_sim::SimError| SourceError::InvalidConfig(e.to_string());
-        let pv0_pct = scenario.pv_span.to_percent(scenario.sp0).get();
-        let cv0 = scenario.cv0.get();
-        let plant = Fopdt::new(scenario.process, scenario.dt, pv0_pct, cv0).map_err(invalid)?;
-        let controller = IdealPi::new(
-            PiParams {
-                kc: scenario.kc,
-                ti: scenario.ti,
-                action: ControlAction::Reverse,
-                cv_lo: 0.0,
-                cv_hi: 100.0,
-            },
-            scenario.dt,
-            cv0,
-        )
-        .map_err(invalid)?;
-        let noise = WhiteNoise::new(scenario.noise_std.get(), scenario.seed);
+        let invalid = |id: &LoopId, e: lt_sim::SimError| {
+            SourceError::InvalidConfig(format!("loop '{id}': {e}"))
+        };
+        let dt = scenario.dt;
+        let mut loops: Vec<SimLoop> = Vec::with_capacity(scenario.loops.len());
+        for (i, spec) in scenario.loops.iter().enumerate() {
+            let y0 = spec.pv_span.to_percent(spec.sp0).get();
+            let u0 = match spec.input_from {
+                // The driving loop starts at its own steady state.
+                Some(j) => {
+                    let src = &scenario.loops[j];
+                    src.pv_span.to_percent(src.sp0).get()
+                }
+                None => spec.cv0.get(),
+            };
+            let process = DiscreteProcess::new(&spec.process, dt, y0, u0)
+                .map_err(|e| invalid(&spec.id, e))?;
+            let mut controller = emulator(
+                spec.instruction,
+                &spec.controller,
+                spec.action,
+                dt,
+                spec.cv0,
+            )
+            .map_err(|e| invalid(&spec.id, e))?;
+            controller.initialise(y0, y0, spec.cv0.get());
+            let mut mcfg = spec.measurement;
+            mcfg.seed = scenario.seed.wrapping_add(i as u64);
+            let measurement = Measurement::new(mcfg, dt).map_err(|e| invalid(&spec.id, e))?;
+            loops.push(SimLoop {
+                process,
+                controller,
+                measurement,
+                next_event: 0,
+                sp: spec.sp0,
+                manual: false,
+                manual_cv: spec.cv0.get(),
+                cv: spec.cv0.get(),
+                pv_eu: spec.sp0.get(),
+                load: 0.0,
+            });
+        }
         Ok(Self {
-            sp: scenario.sp0,
-            cv_pct: cv0,
-            pv_pct: pv0_pct,
-            plant,
-            controller,
-            noise,
+            scenario,
+            loops,
             n: 0,
             start,
             max_samples: None,
-            scenario,
+            index_cache: None,
         })
     }
 
@@ -168,31 +139,152 @@ impl SimSource {
         self
     }
 
-    fn config(&self) -> LoopConfig {
+    /// The scenario this source runs.
+    pub fn scenario(&self) -> &SimScenario {
+        &self.scenario
+    }
+
+    /// Every signal this source provides, in a stable order: pv, sp, cv,
+    /// mode (and `load` if the loop has disturbances) for each loop.
+    pub fn all_signals(&self) -> Vec<SignalId> {
+        let mut out = Vec::new();
+        for spec in &self.scenario.loops {
+            for kind in [
+                SignalKind::Pv,
+                SignalKind::Sp,
+                SignalKind::Cv,
+                SignalKind::Mode,
+            ] {
+                out.push(SignalId::new(&spec.id, kind));
+            }
+            if !spec.disturbances.is_empty() {
+                out.push(SignalId::new(
+                    &spec.id,
+                    SignalKind::Extra(LOAD_SIGNAL.into()),
+                ));
+            }
+        }
+        out
+    }
+
+    fn config(&self, i: usize) -> LoopConfig {
+        let spec = &self.scenario.loops[i];
         LoopConfig {
-            id: self.scenario.loop_id.clone(),
-            kind: LoopKind::Simulated,
-            pv_span: self.scenario.pv_span,
-            cv_span: self.scenario.cv_span,
-            form: EquationForm::Dependent,
-            action: ControlAction::Reverse,
+            id: spec.id.clone(),
+            kind: spec.instruction,
+            pv_span: spec.pv_span,
+            cv_span: spec.cv_span,
+            form: match spec.controller.gains.form() {
+                EquationForm::Dependent => EquationForm::Dependent,
+                EquationForm::Independent => EquationForm::Independent,
+            },
+            action: spec.action,
             update_period: self.scenario.dt,
-            pv_unit: None,
-            cv_unit: Some("%".into()),
+            pv_unit: spec.pv_unit.clone(),
+            cv_unit: spec.cv_unit.clone(),
             provenance: Provenance {
                 verified: true,
                 source: format!("simulation scenario '{}'", self.scenario.name),
             },
+            controller: Some(spec.controller),
         }
     }
 
-    fn value_of(&self, kind: &SignalKind, measured_pv: f64) -> Option<f64> {
+    fn mode(&self, i: usize) -> LoopMode {
+        if self.loops[i].manual {
+            LoopMode::Manual
+        } else if self.scenario.loops[i].sp_from.is_some() {
+            LoopMode::Cascade
+        } else {
+            LoopMode::Auto
+        }
+    }
+
+    fn resolve(&self, signals: &[SignalId]) -> Result<Vec<(usize, SignalKind)>, SourceError> {
+        let mut out = Vec::with_capacity(signals.len());
+        for s in signals {
+            let i = self
+                .scenario
+                .loops
+                .iter()
+                .position(|l| l.id == s.loop_id)
+                .ok_or_else(|| SourceError::UnknownSignal(s.clone()))?;
+            match &s.kind {
+                SignalKind::Extra(name)
+                    if name != LOAD_SIGNAL || self.scenario.loops[i].disturbances.is_empty() =>
+                {
+                    return Err(SourceError::UnknownSignal(s.clone()));
+                }
+                _ => out.push((i, s.kind.clone())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Advances every loop by one period at time `t` (controllers and
+    /// measurements first, then the processes).
+    fn step(&mut self, t: Seconds) {
+        let tol = 1e-9;
+        for i in 0..self.loops.len() {
+            let spec = &self.scenario.loops[i];
+            // Events due at or before t.
+            while let Some(ev) = spec.events.get(self.loops[i].next_event) {
+                if ev.at().get() > t.get() + tol {
+                    break;
+                }
+                let l = &mut self.loops[i];
+                match *ev {
+                    SimEvent::Setpoint { sp, .. } => l.sp = sp,
+                    SimEvent::Manual { manual, .. } => {
+                        if manual && !l.manual {
+                            l.manual_cv = l.cv;
+                        }
+                        l.manual = manual;
+                    }
+                    SimEvent::Output { cv, .. } => l.manual_cv = cv.get(),
+                }
+                l.next_event += 1;
+            }
+            let sp = match spec.sp_from {
+                Some(j) => spec.pv_span.from_percent(Percent::new(self.loops[j].cv)),
+                None => self.loops[i].sp,
+            };
+            let l = &mut self.loops[i];
+            l.sp = sp;
+            let y = l.process.output();
+            let pv_pct = l.measurement.measure(y);
+            let sp_pct = spec.pv_span.to_percent(sp).get();
+            l.cv = if l.manual {
+                let cv = l
+                    .manual_cv
+                    .clamp(spec.controller.cv_lo.get(), spec.controller.cv_hi.get());
+                l.controller.initialise(sp_pct, pv_pct, cv);
+                cv
+            } else {
+                l.controller.update(sp_pct, pv_pct)
+            };
+            l.pv_eu = spec.pv_span.from_percent(Percent::new(pv_pct)).get();
+            l.load = total(&spec.disturbances, t);
+        }
+        // Process inputs use this period's outputs before any process moves.
+        let outputs: Vec<f64> = self.loops.iter().map(|l| l.process.output()).collect();
+        for (i, l) in self.loops.iter_mut().enumerate() {
+            let base = match self.scenario.loops[i].input_from {
+                Some(j) => outputs[j],
+                None => l.cv,
+            };
+            l.process.step(base + l.load);
+        }
+    }
+
+    fn value(&self, i: usize, kind: &SignalKind) -> f64 {
+        let l = &self.loops[i];
         match kind {
-            SignalKind::Pv => Some(measured_pv),
-            SignalKind::Sp => Some(self.sp.get()),
-            SignalKind::Cv => Some(self.cv_pct),
-            SignalKind::Mode => Some(LoopMode::Auto.code()),
-            SignalKind::Extra(_) => None,
+            SignalKind::Pv => l.pv_eu,
+            SignalKind::Sp => l.sp.get(),
+            SignalKind::Cv => l.cv,
+            SignalKind::Mode => self.mode(i).code(),
+            SignalKind::Extra(_) => l.load,
         }
     }
 }
@@ -200,24 +292,28 @@ impl SimSource {
 impl ReadOnlySource for SimSource {
     fn identity(&mut self) -> Result<ControllerIdentity, SourceError> {
         Ok(ControllerIdentity {
-            name: format!("Simulator ({})", self.scenario.name),
+            name: format!("Simulator: {}", self.scenario.title),
             catalog: "SIM".into(),
             firmware: env!("CARGO_PKG_VERSION").into(),
         })
     }
 
     fn list_loops(&mut self) -> Result<Vec<LoopSummary>, SourceError> {
-        Ok(vec![LoopSummary {
-            id: self.scenario.loop_id.clone(),
-            kind: LoopKind::Simulated,
-        }])
+        Ok(self
+            .scenario
+            .loops
+            .iter()
+            .map(|l| LoopSummary {
+                id: l.id.clone(),
+                kind: l.instruction,
+            })
+            .collect())
     }
 
     fn read_loop_config(&mut self, id: &LoopId) -> Result<LoopConfig, SourceError> {
-        if *id == self.scenario.loop_id {
-            Ok(self.config())
-        } else {
-            Err(SourceError::UnknownLoop(id.clone()))
+        match self.scenario.loops.iter().position(|l| &l.id == id) {
+            Some(i) => Ok(self.config(i)),
+            None => Err(SourceError::UnknownLoop(id.clone())),
         }
     }
 
@@ -225,41 +321,22 @@ impl ReadOnlySource for SimSource {
         if self.max_samples.is_some_and(|max| self.n >= max) {
             return Err(SourceError::EndOfData);
         }
-        for s in signals {
-            if s.loop_id != self.scenario.loop_id || matches!(s.kind, SignalKind::Extra(_)) {
-                return Err(SourceError::UnknownSignal(s.clone()));
-            }
+        let cached = self
+            .index_cache
+            .as_ref()
+            .is_some_and(|(sig, _)| sig.as_slice() == signals);
+        if !cached {
+            let idx = self.resolve(signals)?;
+            self.index_cache = Some((signals.to_vec(), idx));
         }
         let t = self.scenario.dt * self.n as f64;
-        if let Some(step) = self
-            .scenario
-            .sp_steps
-            .iter()
-            .rev()
-            .find(|s| s.at.get() <= t.get() + 1e-12)
-        {
-            self.sp = step.sp;
-        }
-        // Measure PV, then run the controller on it, then advance the plant
-        // with the new CV held for one period.
-        let measured_pv = self
-            .scenario
-            .pv_span
-            .from_percent(Percent::new(self.pv_pct))
-            .get()
-            + self.noise.sample();
-        let sp_pct = self.scenario.pv_span.to_percent(self.sp).get();
-        let pv_meas_pct = self.scenario.pv_span.to_percent(Eu::new(measured_pv)).get();
-        self.cv_pct = self.controller.update(sp_pct, pv_meas_pct);
-
+        self.step(t);
         let mut values = Vec::with_capacity(signals.len());
-        for s in signals {
-            let v = self
-                .value_of(&s.kind, measured_pv)
-                .ok_or_else(|| SourceError::UnknownSignal(s.clone()))?;
-            values.push((s.clone(), v));
+        if let Some((_, idx)) = &self.index_cache {
+            for (s, (i, kind)) in signals.iter().zip(idx) {
+                values.push((s.clone(), self.value(*i, kind)));
+            }
         }
-        self.pv_pct = self.plant.step(self.cv_pct);
         self.n += 1;
         Ok(Sample {
             t,
@@ -281,6 +358,9 @@ impl ReadOnlySource for SimSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lt_core::units::PercentPerPercent;
+    use lt_sim::closed_loop::{Scenario, simulate};
+    use lt_sim::measurement::MeasurementConfig;
 
     fn signals(id: &LoopId) -> Vec<SignalId> {
         [
@@ -294,22 +374,29 @@ mod tests {
         .collect()
     }
 
-    fn run(n: usize) -> Vec<Sample> {
-        let sc = SimScenario::fopdt_basic().unwrap();
-        let sig = signals(&sc.loop_id);
-        let mut src = SimSource::deterministic(sc).unwrap();
-        (0..n).map(|_| src.read_samples(&sig).unwrap()).collect()
+    fn run(name: &str, n: usize) -> (SimScenario, Vec<Sample>) {
+        let sc = SimScenario::by_name(name).unwrap();
+        let mut src = SimSource::deterministic(sc.clone()).unwrap();
+        let sig = src.all_signals();
+        let out = (0..n).map(|_| src.read_samples(&sig).unwrap()).collect();
+        (sc, out)
+    }
+
+    fn series(samples: &[Sample], id: &str, kind: SignalKind) -> Vec<f64> {
+        let sig = SignalId::new(&LoopId(id.into()), kind);
+        samples.iter().map(|s| s.get(&sig).unwrap()).collect()
     }
 
     #[test]
     fn same_seed_gives_identical_samples() {
-        assert_eq!(run(500), run(500));
+        assert_eq!(run("fopdt-basic", 500).1, run("fopdt-basic", 500).1);
+        assert_eq!(run("cascade", 300).1, run("cascade", 300).1);
     }
 
     #[test]
     fn works_as_a_trait_object() {
         let sc = SimScenario::fopdt_basic().unwrap();
-        let sig = signals(&sc.loop_id);
+        let sig = signals(&sc.loops[0].id);
         let mut src: Box<dyn ReadOnlySource> =
             Box::new(SimSource::deterministic(sc).unwrap().with_limit(3));
         assert_eq!(src.list_loops().unwrap().len(), 1);
@@ -321,21 +408,145 @@ mod tests {
             Err(SourceError::EndOfData)
         ));
         assert_eq!(src.status(), ConnectionStatus::Finished);
+        assert!(src.time_range().is_none());
+        assert!(src.seek(Seconds::new(1.0)).is_err());
     }
 
     #[test]
     fn closed_loop_tracks_setpoint() {
         // After the SP step to 125 at t = 10 s, PV must settle near 125 well
         // before the next step at 60 s.
-        let samples = run(240); // 60 s at 0.25 s
-        let sc = SimScenario::fopdt_basic().unwrap();
-        let pv_id = SignalId::new(&sc.loop_id, SignalKind::Pv);
-        let tail: Vec<f64> = samples[200..240]
-            .iter()
-            .map(|s| s.get(&pv_id).unwrap())
-            .collect();
-        let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+        let (_, samples) = run("fopdt-basic", 240);
+        let pv = series(&samples, "SIM_FIC100", SignalKind::Pv);
+        let mean = pv[200..240].iter().sum::<f64>() / 40.0;
         assert!((mean - 125.0).abs() < 1.0, "PV mean {mean}");
+    }
+
+    #[test]
+    fn matches_the_m1_closed_loop_simulator() {
+        // Without noise, events or disturbances, one simulated loop must give
+        // exactly what lt-sim's closed-loop simulator gives for the same
+        // model, instruction and gains.
+        let mut sc = SimScenario::by_name("flow-loop").unwrap();
+        let spec = &mut sc.loops[0];
+        spec.events.clear();
+        spec.disturbances.clear();
+        spec.measurement = MeasurementConfig::ideal();
+        spec.events.push(SimEvent::Setpoint {
+            at: Seconds::new(5.0),
+            sp: Eu::new(80.0),
+        });
+        let spec = sc.loops[0].clone();
+        let n = 400;
+        let mut src = SimSource::deterministic(sc.clone()).unwrap();
+        let sig = signals(&spec.id);
+        let samples: Vec<Sample> = (0..n).map(|_| src.read_samples(&sig).unwrap()).collect();
+        let pv: Vec<f64> = series(&samples, "FIC101", SignalKind::Pv)
+            .iter()
+            .map(|v| spec.pv_span.to_percent(Eu::new(*v)).get())
+            .collect();
+        let cv = series(&samples, "FIC101", SignalKind::Cv);
+
+        let y0 = spec.pv_span.to_percent(spec.sp0);
+        let scenario = Scenario {
+            duration: sc.dt * n as f64,
+            y0,
+            u0: spec.cv0,
+            sp_changes: vec![(Seconds::new(5.0), spec.pv_span.to_percent(Eu::new(80.0)))],
+            disturbances: Vec::new(),
+            measurement: MeasurementConfig::ideal(),
+        };
+        let mut c = emulator(
+            spec.instruction,
+            &spec.controller,
+            spec.action,
+            sc.dt,
+            spec.cv0,
+        )
+        .unwrap();
+        c.initialise(y0.get(), y0.get(), spec.cv0.get());
+        let run = simulate(&spec.process, c.as_mut(), &scenario).unwrap();
+        for k in 0..n {
+            assert!((run.pv[k] - pv[k]).abs() < 1e-9, "pv at {k}");
+            assert!((run.cv[k] - cv[k]).abs() < 1e-9, "cv at {k}");
+        }
+        let _ = PercentPerPercent::new(0.0);
+    }
+
+    #[test]
+    fn manual_bump_holds_the_output() {
+        let (_, samples) = run("flow-loop", 1000);
+        let cv = series(&samples, "FIC101", SignalKind::Cv);
+        let mode = series(&samples, "FIC101", SignalKind::Mode);
+        // 95 s to 150 s at 0.25 s: CV held at 53 % in manual.
+        assert_eq!(LoopMode::from_code(mode[500]), LoopMode::Manual);
+        assert!((cv[500] - 53.0).abs() < 1e-12);
+        assert_eq!(LoopMode::from_code(mode[100]), LoopMode::Auto);
+    }
+
+    #[test]
+    fn cascade_inner_loop_follows_outer_output() {
+        let (sc, samples) = run("cascade", 14400);
+        let outer_cv = series(&samples, "LIC501", SignalKind::Cv);
+        let inner_sp = series(&samples, "FIC502", SignalKind::Sp);
+        let inner = &sc.loops[1];
+        for k in [0, 500, 1500, 14399] {
+            let want = inner.pv_span.from_percent(Percent::new(outer_cv[k])).get();
+            assert!((inner_sp[k] - want).abs() < 1e-9);
+        }
+        let mode = series(&samples, "FIC502", SignalKind::Mode);
+        assert_eq!(LoopMode::from_code(mode[10]), LoopMode::Cascade);
+        // The level returns to its setpoint (55 %) after the outflow step at
+        // 300 s; check the last 100 s of one hour.
+        let level = series(&samples, "LIC501", SignalKind::Pv);
+        let tail = &level[14000..14400];
+        let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+        assert!((mean - 55.0).abs() < 1.0, "level mean {mean}");
+    }
+
+    #[test]
+    fn external_oscillation_has_the_disturbance_period() {
+        // 600 s at 0.5 s; count upward zero crossings of PV − SP in the last
+        // 450 s: a 90 s sine gives 5 (±1).
+        let (_, samples) = run("external-oscillation", 1200);
+        let pv = series(&samples, "FIC601", SignalKind::Pv);
+        let sp = series(&samples, "FIC601", SignalKind::Sp);
+        let e: Vec<f64> = pv.iter().zip(&sp).map(|(p, s)| p - s).collect();
+        let tail = &e[300..];
+        let amp = tail.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(amp > 1.0, "amplitude {amp}");
+        // Count crossings with hysteresis of half the amplitude so that noise
+        // near zero does not add crossings.
+        let h = 0.5 * amp;
+        let (mut below, mut crossings) = (false, 0);
+        for &v in tail {
+            if v < -h {
+                below = true;
+            } else if v > h && below {
+                below = false;
+                crossings += 1;
+            }
+        }
+        assert!((4..=6).contains(&crossings), "{crossings} crossings");
+    }
+
+    #[test]
+    fn every_scenario_stays_bounded_for_30_minutes() {
+        for name in SimScenario::built_in_names() {
+            let sc = SimScenario::by_name(name).unwrap();
+            let n = (1800.0 / sc.dt.get()) as usize;
+            let mut src = SimSource::deterministic(sc.clone()).unwrap();
+            let sig = src.all_signals();
+            for _ in 0..n {
+                let s = src.read_samples(&sig).unwrap();
+                for (id, v) in &s.values {
+                    assert!(v.is_finite(), "{name}: {id} = {v}");
+                    if id.kind == SignalKind::Cv {
+                        assert!((-1e-9..=100.0 + 1e-9).contains(v), "{name}: {id} = {v}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -348,5 +559,16 @@ mod tests {
             src.read_samples(&[SignalId::new(&other, SignalKind::Pv)])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn configuration_carries_the_controller_snapshot() {
+        let sc = SimScenario::by_name("noisy-pressure").unwrap();
+        let id = sc.loops[0].id.clone();
+        let mut src = SimSource::deterministic(sc).unwrap();
+        let cfg = src.read_loop_config(&id).unwrap();
+        assert_eq!(cfg.kind, lt_core::config::LoopKind::Pid);
+        assert!(cfg.controller.is_some());
+        assert_eq!(cfg.action, lt_core::config::ControlAction::Direct);
     }
 }

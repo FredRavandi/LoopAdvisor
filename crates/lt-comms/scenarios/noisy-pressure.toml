@@ -1,0 +1,18 @@
+title = "Noisy pressure loop"
+description = "Header pressure on a vent valve (FOPDT, negative gain, direct action) under the PID instruction. Heavy filtered noise and transmitter quantisation."
+period_s = 0.2
+seed = 41
+
+[[loops]]
+id = "PIC401"
+description = "Header pressure (vent valve)"
+instruction = "pid"
+action = "direct"
+pv_span = [0.0, 10.0]
+pv_unit = "bar"
+process = { kind = "fopdt", k = -0.6, tau_s = 5.0, theta_s = 0.6 }
+gains = { form = "independent", kp = 0.8, ki_per_s = 0.2, kd_s = 0.0 }
+initial = { sp = 6.0, cv = 40.0 }
+events = [{ at_s = 60.0, sp = 6.5 }, { at_s = 180.0, sp = 6.0 }]
+disturbances = [{ kind = "step", at_s = 240.0, size_pct = 6.0 }]
+measurement = { noise_sd_pct = 1.5, noise_tau_s = 0.3, quantum_pct = 0.05 }

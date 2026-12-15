@@ -20,6 +20,21 @@ thiserror = "2"
 anyhow = "1"
 approx = "0.5"
 proptest = "1"
+lt-ident = { path = "crates/lt-ident" }
+lt-tuning = { path = "crates/lt-tuning" }
+lt-report = { path = "crates/lt-report" }
+toml = "1.2"
+crossbeam-channel = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# GUI (M2). wgpu backend only; no accesskit (its Linux tree is unmaintained)
+# and no persistence feature (settings use our own TOML file). x11 is needed
+# only so that the Linux CI build compiles.
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts", "x11"] }
+egui = "0.38.1"
+egui_plot = "0.39.0"
+# Native file dialog, Windows only (see lt-gui/Cargo.toml).
+rfd = { version = "0.18", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -42,3 +57,23 @@ opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The maths crates and the GUI are slow without optimisation; keep
+# `cargo run -p lt-gui` (debug) responsive.
+[profile.dev.package.lt-core]
+opt-level = 3
+
+[profile.dev.package.lt-sim]
+opt-level = 3
+
+[profile.dev.package.lt-ident]
+opt-level = 3
+
+[profile.dev.package.lt-tuning]
+opt-level = 3
+
+[profile.dev.package.lt-comms]
+opt-level = 3
+
+[profile.dev.package.lt-gui]
+opt-level = 1

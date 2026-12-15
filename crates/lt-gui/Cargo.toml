@@ -1,6 +1,6 @@
 [package]
 name = "lt-gui"
-description = "LoopAdvisor desktop application (eframe/egui). Stub until M2."
+description = "LoopAdvisor desktop application (eframe/egui, wgpu backend)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,26 @@ name = "loopadvisor"
 path = "src/main.rs"
 
 [dependencies]
+lt-core.workspace = true
+lt-sim.workspace = true
+lt-ident.workspace = true
+lt-tuning.workspace = true
+lt-comms.workspace = true
+lt-report.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_plot.workspace = true
+
+# Native file dialogs on Windows only. Other platforms use a path box and
+# drag-and-drop (rfd needs GTK or the XDG portal there).
+[target.'cfg(windows)'.dependencies]
+rfd.workspace = true
 
 [lints]
 workspace = true

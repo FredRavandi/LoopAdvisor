@@ -1,0 +1,20 @@
+title = "Level loop (integrating)"
+description = "Tank level (integrator with lag, theta 2 s) under PPID with slow gains. Setpoint step at 60 s, outflow step at 400 s, inflow ramp from 900 s to 1000 s."
+period_s = 0.5
+seed = 31
+
+[[loops]]
+id = "LIC301"
+description = "Surge tank level"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "%"
+process = { kind = "ipdt_lag", ki_per_s = 0.01, tau_s = 4.0, theta_s = 2.0 }
+gains = { form = "independent", p = 1.5, i_per_min = 0.5, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 60.0, sp = 60.0 }]
+disturbances = [
+  { kind = "step", at_s = 400.0, size_pct = -5.0 },
+  { kind = "ramp", at_s = 900.0, until_s = 1000.0, rate_pct_per_s = 0.03 },
+]
+measurement = { noise_sd_pct = 0.3, noise_tau_s = 2.0 }

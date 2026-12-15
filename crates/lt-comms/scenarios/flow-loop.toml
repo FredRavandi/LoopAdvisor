@@ -1,0 +1,26 @@
+# Flow loop. SPEC 6.5 asks for a flow loop with valve stiction; the stiction
+# model arrives in M4 (DECISIONS D-012), so this loop has none yet.
+title = "Flow loop"
+description = "Fast flow loop (FOPDT, tau 3 s, theta 0.75 s) under PPID with sluggish gains. A manual bump test runs from 90 s to 200 s; a load step hits at 300 s. Stiction is added in M4."
+period_s = 0.25
+seed = 11
+
+[[loops]]
+id = "FIC101"
+description = "Feed flow"
+instruction = "ppid"
+pv_span = [0.0, 120.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.1, tau_s = 3.0, theta_s = 0.75 }
+gains = { form = "independent", p = 0.3, i_per_min = 3.0, d_min = 0.0 }
+initial = { sp = 60.0, cv = 45.0 }
+events = [
+  { at_s = 20.0, sp = 72.0 },
+  { at_s = 90.0, mode = "manual" },
+  { at_s = 95.0, cv = 53.0 },
+  { at_s = 150.0, cv = 47.0 },
+  { at_s = 200.0, mode = "auto" },
+  { at_s = 240.0, sp = 60.0 },
+]
+disturbances = [{ kind = "step", at_s = 300.0, size_pct = 5.0 }]
+measurement = { noise_sd_pct = 0.4, noise_tau_s = 0.3 }

@@ -15,6 +15,9 @@ pub enum SimError {
         /// Why it is invalid.
         reason: &'static str,
     },
+    /// The requested combination is not supported by the emulators.
+    #[error("not supported: {0}")]
+    Unsupported(&'static str),
 }
 
 pub(crate) fn require(

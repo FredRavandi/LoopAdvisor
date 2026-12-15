@@ -2,6 +2,9 @@
 
 [graph]
 all-features = true
+# Only the platforms LoopAdvisor is built for (CLAUDE.md §2). Without this,
+# macOS, Android and web crates of the GUI stack enter the graph (D-018).
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 
 [advisories]
 # Fail on vulnerabilities and on unmaintained or yanked crates.
@@ -24,6 +27,14 @@ allow = [
 confidence-threshold = 0.9
 # The list covers crates expected from M2 onwards; do not warn for unused entries.
 unused-allowed-license = "allow"
+# Approved for M2 on 2026-12-16 (DECISIONS D-018), scoped to one crate each.
+exceptions = [
+    # Fonts embedded by egui. The licence texts ship in the About dialog, as
+    # OFL-1.1 requires.
+    { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    # Dynamic loader used by wgpu; ISC is functionally equivalent to MIT.
+    { crate = "libloading", allow = ["ISC"] },
+]
 
 [licenses.private]
 # Our own crates are unpublished (publish = false) and carry no licence yet.
@@ -34,6 +45,24 @@ multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+# Duplicate versions pulled in by the GUI stack (eframe, wgpu, winit) on the
+# two target platforms. Each skip is pinned to an exact version so that any
+# new duplicate still fails (DECISIONS D-018). Re-check when eframe or wgpu
+# is upgraded.
+skip = [
+    { crate = "hashbrown@0.16.1", reason = "gpu-allocator (wgpu-hal) is behind indexmap" },
+    { crate = "linux-raw-sys@0.4.15", reason = "rustix 0.38 via calloop (winit, Linux)" },
+    { crate = "miniz_oxide@0.8.9", reason = "png (eframe icon loading) is behind flate2" },
+    { crate = "rustc-hash@1.1.0", reason = "naga (wgpu shader translator)" },
+    { crate = "rustix@0.38.44", reason = "calloop (winit, Linux)" },
+    { crate = "syn@3.0.10", reason = "bytemuck_derive (egui rendering) uses syn 3" },
+    { crate = "thiserror@1.0.69", reason = "older users in the winit stack" },
+    { crate = "thiserror-impl@1.0.69", reason = "older users in the winit stack" },
+    { crate = "windows-link@0.2.1", reason = "two windows-rs generations (winit, wgpu)" },
+    { crate = "windows-sys@0.52.0", reason = "windows-rs generations in winit, wgpu and std helpers" },
+    { crate = "windows-sys@0.59.0", reason = "windows-rs generations in winit, wgpu and std helpers" },
+    { crate = "windows-sys@0.61.2", reason = "windows-rs generations in winit, wgpu and std helpers" },
+]
 
 # Layer 1 of the read-only guarantee: only lt-comms may depend on libplctag.
 # plctag-sys and the helper crates may only be pulled in through plctag

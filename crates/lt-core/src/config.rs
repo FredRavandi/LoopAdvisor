@@ -1,7 +1,9 @@
 //! Loop configuration model and sample types shared by sources and maths.
 
 use crate::span::EuSpan;
-use crate::units::Seconds;
+use crate::units::{
+    Minutes, PerMinute, PerSecond, Percent, PercentPerPercent, PercentPerSecond, Seconds,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::SystemTime;
@@ -60,6 +62,145 @@ impl ControlAction {
         match self {
             ControlAction::Reverse => 1.0,
             ControlAction::Direct => -1.0,
+        }
+    }
+}
+
+/// Gains as stored in the instruction, in the instruction's own units.
+///
+/// The member names and units are those recorded in `docs/VERIFY.md`
+/// (PIDE: 1756-RM006; PPID: PROCES-RM215; PID: 1756-RM018). Conversion to
+/// and from the ideal form lives in `lt-tuning::logix`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "form", rename_all = "snake_case")]
+pub enum InstructionGains {
+    /// PIDE or PPID, independent form (`PGain`, `IGain` 1/min, `DGain` min).
+    VelocityIndependent {
+        /// Proportional gain, unitless.
+        p_gain: PercentPerPercent,
+        /// Integral gain, 1/min.
+        i_gain: PerMinute,
+        /// Derivative gain, min.
+        d_gain: Minutes,
+    },
+    /// PIDE or PPID, dependent form (`PGain` = Kc, `IGain` = Ti min,
+    /// `DGain` = Td min).
+    VelocityDependent {
+        /// Controller gain Kc, unitless.
+        kc: PercentPerPercent,
+        /// Reset time Ti, min per repeat (0 disables the integral, assumed).
+        ti: Minutes,
+        /// Rate time Td, min.
+        td: Minutes,
+    },
+    /// PID instruction, independent form (`.KP`, `.KI` 1/s, `.KD` s).
+    PidIndependent {
+        /// `.KP`, unitless.
+        kp: PercentPerPercent,
+        /// `.KI`, 1/s.
+        ki: PerSecond,
+        /// `.KD`, s.
+        kd: Seconds,
+    },
+    /// PID instruction, dependent form (`.KP` = Kc, `.KI` = Ti min,
+    /// `.KD` = Td min).
+    PidDependent {
+        /// `.KP` = Kc, unitless.
+        kc: PercentPerPercent,
+        /// `.KI` = Ti, min per repeat.
+        ti: Minutes,
+        /// `.KD` = Td, min.
+        td: Minutes,
+    },
+}
+
+impl InstructionGains {
+    /// The equation form these gains use.
+    pub fn form(&self) -> EquationForm {
+        match self {
+            InstructionGains::VelocityIndependent { .. }
+            | InstructionGains::PidIndependent { .. } => EquationForm::Independent,
+            InstructionGains::VelocityDependent { .. } | InstructionGains::PidDependent { .. } => {
+                EquationForm::Dependent
+            }
+        }
+    }
+
+    /// `true` for the PID instruction's gains, `false` for PIDE/PPID.
+    pub fn is_pid_instruction(&self) -> bool {
+        matches!(
+            self,
+            InstructionGains::PidIndependent { .. } | InstructionGains::PidDependent { .. }
+        )
+    }
+}
+
+fn default_cv_hi() -> Percent {
+    Percent::new(100.0)
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A snapshot of the controller's tuning-relevant configuration, in % of
+/// span, so that the current tuning can be shown and simulated. Fields that
+/// do not apply to an instruction are ignored by its emulator.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ControllerSnapshot {
+    /// Current gains.
+    pub gains: InstructionGains,
+    /// CV low limit, % of CV span.
+    #[serde(default)]
+    pub cv_lo: Percent,
+    /// CV high limit, % of CV span.
+    #[serde(default = "default_cv_hi")]
+    pub cv_hi: Percent,
+    /// PPID `Cfg_PSPWeight` (b). Default 1.
+    #[serde(default = "default_one")]
+    pub p_sp_weight: f64,
+    /// PPID `Cfg_DSPWeight` (c). Default 0.
+    #[serde(default)]
+    pub d_sp_weight: f64,
+    /// PPID `Cfg_UseDSmoothing`. Default false.
+    #[serde(default)]
+    pub d_smoothing: bool,
+    /// PIDE `PVEProportional`. Default false.
+    #[serde(default)]
+    pub pv_proportional: bool,
+    /// PIDE `PVEDerivative`. Default true.
+    #[serde(default = "default_true")]
+    pub pv_derivative: bool,
+    /// PID `.CTL` DOE (derivative of error). Default false.
+    #[serde(default)]
+    pub derivative_of_error: bool,
+    /// CV rate-of-change limit when increasing, % per second. 0 = none.
+    #[serde(default)]
+    pub cv_roc_incr: PercentPerSecond,
+    /// CV rate-of-change limit when decreasing, % per second. 0 = none.
+    #[serde(default)]
+    pub cv_roc_decr: PercentPerSecond,
+}
+
+impl ControllerSnapshot {
+    /// A snapshot with the given gains and instruction defaults elsewhere.
+    pub fn new(gains: InstructionGains) -> Self {
+        Self {
+            gains,
+            cv_lo: Percent::new(0.0),
+            cv_hi: default_cv_hi(),
+            p_sp_weight: 1.0,
+            d_sp_weight: 0.0,
+            d_smoothing: false,
+            pv_proportional: false,
+            pv_derivative: true,
+            derivative_of_error: false,
+            cv_roc_incr: PercentPerSecond::new(0.0),
+            cv_roc_decr: PercentPerSecond::new(0.0),
         }
     }
 }
@@ -232,6 +373,10 @@ pub struct LoopConfig {
     pub cv_unit: Option<String>,
     /// Provenance of the configuration.
     pub provenance: Provenance,
+    /// Current tuning and instruction options, if known. Session files
+    /// written before M2 have none.
+    #[serde(default)]
+    pub controller: Option<ControllerSnapshot>,
 }
 
 /// Summary of a loop for the loop browser.

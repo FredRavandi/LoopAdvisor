@@ -3,6 +3,7 @@
 use lt_core::config::{
     ConnectionStatus, ControllerIdentity, LoopConfig, LoopId, LoopSummary, Sample, SignalId,
 };
+use lt_core::units::Seconds;
 use thiserror::Error;
 
 /// Errors from a data source.
@@ -61,4 +62,19 @@ pub trait ReadOnlySource: Send {
 
     /// Current connection status.
     fn status(&self) -> ConnectionStatus;
+
+    /// First and last sample time of a recorded source, for a seek bar.
+    /// Live and simulated sources have no fixed range and return `None`.
+    fn time_range(&self) -> Option<(Seconds, Seconds)> {
+        None
+    }
+
+    /// Moves the read position of a recorded source so that the next sample
+    /// is the first one at or after `t`. This only changes where a local
+    /// file is read; it sends nothing anywhere. Sources that cannot seek
+    /// return `NotAvailable`.
+    fn seek(&mut self, t: Seconds) -> Result<(), SourceError> {
+        let _ = t;
+        Err(SourceError::NotAvailable("seeking"))
+    }
 }

@@ -11,6 +11,7 @@ pub mod events;
 pub mod ring;
 pub mod rng;
 pub mod series;
+pub mod session;
 pub mod span;
 pub mod time;
 pub mod units;

@@ -13,5 +13,6 @@ pub mod logix;
 pub mod presets;
 pub mod robust;
 pub mod rules;
+pub mod whatif;
 
 pub use error::TuningError;

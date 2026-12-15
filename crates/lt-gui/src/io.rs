@@ -1,0 +1,446 @@
+//! The I/O worker: the only thread that writes files. It owns the session
+//! spool, the log file, settings saves, exports, bench results and
+//! screenshots, so that neither the UI thread nor the source worker ever
+//! waits on the disk.
+
+use crate::settings::{self, Settings};
+use crate::worker::{Row, Wake};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use lt_core::config::SignalId;
+use lt_core::session::SessionMeta;
+use lt_report::SessionWriter;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Work for the I/O thread.
+#[derive(Debug)]
+pub enum IoCmd {
+    /// Start a new spool (any previous one is closed).
+    SpoolStart {
+        /// Spool id from [`next_spool_id`].
+        id: u64,
+        /// CSV path.
+        path: PathBuf,
+        /// Session metadata.
+        meta: Box<SessionMeta>,
+        /// Columns.
+        columns: Vec<SignalId>,
+    },
+    /// Rows for spool `id` (ignored if that spool is no longer open).
+    SpoolRows {
+        /// Spool id.
+        id: u64,
+        /// Rows.
+        rows: Vec<Row>,
+    },
+    /// Write spool `id`'s buffered rows to disk.
+    SpoolFlush(u64),
+    /// Flush spool `id` and report its row count ([`IoEvent::Spooled`]).
+    SpoolCount(u64),
+    /// Close spool `id`.
+    SpoolStop(u64),
+    /// Save the settings file.
+    SaveSettings(Box<Settings>),
+    /// One line for the log file.
+    Log(String),
+    /// Write a window of data as a session (CSV + meta).
+    Export {
+        /// CSV path.
+        path: PathBuf,
+        /// Metadata.
+        meta: Box<SessionMeta>,
+        /// Columns.
+        columns: Vec<SignalId>,
+        /// Rows.
+        rows: Vec<Row>,
+    },
+    /// Write a text file (bench results).
+    WriteText {
+        /// Path.
+        path: PathBuf,
+        /// Contents.
+        text: String,
+    },
+    /// Write an RGBA image as a 24-bit BMP (screenshots for the user guide
+    /// and for checking layouts).
+    WriteBmp {
+        /// Path.
+        path: PathBuf,
+        /// Width in pixels.
+        width: usize,
+        /// Height in pixels.
+        height: usize,
+        /// RGBA bytes, row-major from the top.
+        rgba: Vec<u8>,
+    },
+    /// Flush and end the thread.
+    Shutdown,
+}
+
+/// Results reported back to the UI.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IoEvent {
+    /// A file was written.
+    Wrote(PathBuf),
+    /// Rows written so far to spool `id`.
+    Spooled {
+        /// Spool id.
+        id: u64,
+        /// Data rows written.
+        rows: u64,
+    },
+    /// Something failed.
+    Error(String),
+}
+
+/// The UI's side of the I/O worker.
+#[derive(Debug, Clone)]
+pub struct IoHandle {
+    /// Commands.
+    pub tx: Sender<IoCmd>,
+    /// Results.
+    pub rx: Receiver<IoEvent>,
+}
+
+/// Starts the I/O thread. `log_path` is the log file (appended to). Join
+/// the returned thread after sending [`IoCmd::Shutdown`] so that nothing
+/// queued is lost at exit.
+pub fn spawn(
+    settings_path: Option<PathBuf>,
+    log_path: Option<PathBuf>,
+    wake: Wake,
+) -> Result<(IoHandle, std::thread::JoinHandle<()>), String> {
+    let (tx, rx) = unbounded::<IoCmd>();
+    let (ev_tx, ev_rx) = unbounded::<IoEvent>();
+    let thread = std::thread::Builder::new()
+        .name("io-worker".into())
+        .spawn(move || run(rx, ev_tx, settings_path, log_path, wake))
+        .map_err(|e| format!("cannot start the I/O worker: {e}"))?;
+    Ok((IoHandle { tx, rx: ev_rx }, thread))
+}
+
+struct Spool {
+    id: u64,
+    writer: SessionWriter,
+    last_flush: Instant,
+    failed: bool,
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => std::fs::create_dir_all(p)
+            .map_err(|e| format!("cannot create folder {}: {e}", p.display())),
+        _ => Ok(()),
+    }
+}
+
+/// Largest spool, rows (about 1 GB for ten loops).
+const MAX_SPOOL_ROWS: u64 = 2_000_000;
+
+static SPOOL_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A new spool id.
+pub fn next_spool_id() -> u64 {
+    SPOOL_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Largest log file before it is rotated to `.1`.
+const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
+fn open_log(path: &Path) -> Option<std::fs::File> {
+    ensure_parent(path).ok()?;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+fn run(
+    rx: Receiver<IoCmd>,
+    ev: Sender<IoEvent>,
+    settings_path: Option<PathBuf>,
+    log_path: Option<PathBuf>,
+    wake: Wake,
+) {
+    let mut spool: Option<Spool> = None;
+    let mut log = log_path.as_deref().and_then(open_log);
+    let report = |e: IoEvent| {
+        let _ = ev.send(e);
+        wake();
+    };
+    loop {
+        let cmd = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(c) => c,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if let Some(s) = spool.as_mut()
+                    && s.last_flush.elapsed() > Duration::from_secs(1)
+                {
+                    let _ = s.writer.flush();
+                    s.last_flush = Instant::now();
+                }
+                if let Some(l) = log.as_mut() {
+                    let _ = l.flush();
+                }
+                continue;
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        };
+        match cmd {
+            IoCmd::SpoolStart {
+                id,
+                path,
+                meta,
+                columns,
+            } => {
+                if let Some(mut s) = spool.take() {
+                    let _ = s.writer.flush();
+                }
+                match ensure_parent(&path).and_then(|()| {
+                    SessionWriter::create(&path, &meta, &columns).map_err(|e| e.to_string())
+                }) {
+                    Ok(writer) => {
+                        tracing::info!("spooling to {}", path.display());
+                        spool = Some(Spool {
+                            id,
+                            writer,
+                            last_flush: Instant::now(),
+                            failed: false,
+                        });
+                    }
+                    Err(e) => report(IoEvent::Error(format!("spool not started: {e}"))),
+                }
+            }
+            IoCmd::SpoolRows { id, rows } => {
+                if let Some(s) = spool.as_mut().filter(|s| s.id == id && !s.failed) {
+                    if s.writer.rows() >= MAX_SPOOL_ROWS {
+                        s.failed = true;
+                        report(IoEvent::Error(format!(
+                            "spool stopped at {MAX_SPOOL_ROWS} rows; the trend continues"
+                        )));
+                        continue;
+                    }
+                    for r in &rows {
+                        if let Err(e) = s.writer.append(r.t, r.utc, &r.values) {
+                            s.failed = true;
+                            report(IoEvent::Error(format!("spool stopped: {e}")));
+                            break;
+                        }
+                    }
+                    if s.last_flush.elapsed() > Duration::from_secs(1) {
+                        let _ = s.writer.flush();
+                        s.last_flush = Instant::now();
+                    }
+                }
+            }
+            IoCmd::SpoolFlush(id) => {
+                if let Some(s) = spool.as_mut().filter(|s| s.id == id) {
+                    let _ = s.writer.flush();
+                }
+            }
+            IoCmd::SpoolCount(id) => {
+                if let Some(s) = spool.as_mut().filter(|s| s.id == id) {
+                    let _ = s.writer.flush();
+                    report(IoEvent::Spooled {
+                        id,
+                        rows: s.writer.rows(),
+                    });
+                }
+            }
+            IoCmd::SpoolStop(id) => {
+                if spool.as_ref().is_some_and(|s| s.id == id)
+                    && let Some(mut s) = spool.take()
+                {
+                    let _ = s.writer.flush();
+                }
+            }
+            IoCmd::SaveSettings(s) => {
+                if let Some(path) = &settings_path {
+                    let res = settings::to_text(&s).and_then(|text| {
+                        ensure_parent(path)?;
+                        std::fs::write(path, text)
+                            .map_err(|e| format!("cannot save settings to {}: {e}", path.display()))
+                    });
+                    if let Err(e) = res {
+                        report(IoEvent::Error(e));
+                    }
+                }
+            }
+            IoCmd::Log(line) => {
+                if let Some(l) = log.as_mut() {
+                    let _ = l.write_all(line.as_bytes());
+                }
+            }
+            IoCmd::Export {
+                path,
+                meta,
+                columns,
+                rows,
+            } => {
+                let res = ensure_parent(&path).and_then(|()| {
+                    let mut w =
+                        SessionWriter::create(&path, &meta, &columns).map_err(|e| e.to_string())?;
+                    for r in &rows {
+                        w.append(r.t, r.utc, &r.values).map_err(|e| e.to_string())?;
+                    }
+                    w.flush().map_err(|e| e.to_string())
+                });
+                match res {
+                    Ok(()) => report(IoEvent::Wrote(path)),
+                    Err(e) => report(IoEvent::Error(format!("export failed: {e}"))),
+                }
+            }
+            IoCmd::WriteText { path, text } => {
+                let res = ensure_parent(&path).and_then(|()| {
+                    std::fs::write(&path, text)
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+                });
+                match res {
+                    Ok(()) => report(IoEvent::Wrote(path)),
+                    Err(e) => report(IoEvent::Error(e)),
+                }
+            }
+            IoCmd::WriteBmp {
+                path,
+                width,
+                height,
+                rgba,
+            } => {
+                let res = ensure_parent(&path).and_then(|()| {
+                    std::fs::write(&path, bmp(width, height, &rgba))
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+                });
+                match res {
+                    Ok(()) => report(IoEvent::Wrote(path)),
+                    Err(e) => report(IoEvent::Error(e)),
+                }
+            }
+            IoCmd::Shutdown => break,
+        }
+    }
+    if let Some(mut s) = spool.take() {
+        let _ = s.writer.flush();
+    }
+    if let Some(l) = log.as_mut() {
+        let _ = l.flush();
+    }
+}
+
+/// Encodes RGBA pixels (top row first) as an uncompressed 24-bit BMP
+/// (BITMAPINFOHEADER, bottom-up rows padded to 4 bytes).
+pub fn bmp(width: usize, height: usize, rgba: &[u8]) -> Vec<u8> {
+    let row = (width * 3).div_ceil(4) * 4;
+    let data = row * height;
+    let size = 54 + data;
+    let mut out = Vec::with_capacity(size);
+    let u32le = |v: usize| (v as u32).to_le_bytes();
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&u32le(size));
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&u32le(54));
+    out.extend_from_slice(&u32le(40));
+    out.extend_from_slice(&u32le(width));
+    out.extend_from_slice(&u32le(height));
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&u32le(data));
+    out.extend_from_slice(&[0x13, 0x0B, 0, 0, 0x13, 0x0B, 0, 0]);
+    out.extend_from_slice(&[0; 8]);
+    for y in (0..height).rev() {
+        let start = out.len();
+        for x in 0..width {
+            let i = (y * width + x) * 4;
+            let px = rgba.get(i..i + 3).unwrap_or(&[0, 0, 0]);
+            out.extend_from_slice(&[px[2], px[1], px[0]]);
+        }
+        out.resize(start + row, 0);
+    }
+    out
+}
+
+/// A `tracing` writer that sends each formatted line to the I/O worker.
+#[derive(Clone)]
+pub struct LogWriter {
+    tx: Sender<IoCmd>,
+    echo: bool,
+}
+
+impl LogWriter {
+    /// Logs through `tx`; `echo` also prints to standard error (debug runs).
+    pub fn new(tx: Sender<IoCmd>, echo: bool) -> Self {
+        Self { tx, echo }
+    }
+}
+
+impl Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.echo {
+            let _ = std::io::stderr().write_all(buf);
+        }
+        let _ = self
+            .tx
+            .send(IoCmd::Log(String::from_utf8_lossy(buf).into_owned()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A wake function that does nothing (tests).
+#[cfg(test)]
+pub fn no_wake() -> Wake {
+    std::sync::Arc::new(|| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bmp_layout() {
+        // 2×1 image: red, green.
+        let b = bmp(2, 1, &[255, 0, 0, 255, 0, 255, 0, 255]);
+        assert_eq!(&b[0..2], b"BM");
+        assert_eq!(b.len(), 54 + 8);
+        assert_eq!(&b[54..60], &[0, 0, 255, 0, 255, 0]);
+        assert_eq!(&b[60..62], &[0, 0]);
+    }
+
+    #[test]
+    fn export_and_settings_are_written_by_the_worker() {
+        let dir = std::env::temp_dir().join(format!("loopadvisor-io-{}", std::process::id()));
+        let settings_path = dir.join("settings.toml");
+        let (io, thread) = spawn(Some(settings_path.clone()), None, no_wake()).unwrap();
+        io.tx.send(IoCmd::SaveSettings(Box::default())).unwrap();
+        let out = dir.join("x.txt");
+        io.tx
+            .send(IoCmd::WriteText {
+                path: out.clone(),
+                text: "hello".into(),
+            })
+            .unwrap();
+        let ev = io.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ev, IoEvent::Wrote(out.clone()));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "hello");
+        let s = settings::parse(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(s, Settings::default());
+        io.tx.send(IoCmd::Shutdown).unwrap();
+        thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

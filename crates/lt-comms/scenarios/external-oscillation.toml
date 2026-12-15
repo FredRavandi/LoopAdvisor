@@ -1,0 +1,17 @@
+title = "Oscillation from outside the loop"
+description = "A well-tuned flow loop (FOPDT, tau 12 s, theta 2 s) under PIDE, disturbed by a 90 s sine at the process input. The oscillation is not caused by the tuning."
+period_s = 0.5
+seed = 61
+
+[[loops]]
+id = "FIC601"
+description = "Product flow"
+instruction = "pide"
+pv_span = [0.0, 200.0]
+pv_unit = "t/h"
+process = { kind = "fopdt", k = 0.9, tau_s = 12.0, theta_s = 2.0 }
+gains = { form = "independent", p = 0.9, i_per_min = 4.5, d_min = 0.0 }
+initial = { sp = 100.0, cv = 50.0 }
+events = [{ at_s = 120.0, sp = 110.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 4.0, period_s = 90.0 }]
+measurement = { noise_sd_pct = 0.2, noise_tau_s = 0.5 }

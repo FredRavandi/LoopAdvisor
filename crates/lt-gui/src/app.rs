@@ -1,0 +1,1563 @@
+//! Application state and the per-frame logic: draining worker channels
+//! within a time budget, keyboard shortcuts, and the demo, benchmark and
+//! screenshot automation. Drawing lives in [`crate::ui`].
+//!
+//! The UI thread never blocks: it only uses `try_recv` and unbounded or
+//! non-blocking sends (`cargo xtask check-ui-nonblocking` checks this file
+//! and `ui/`).
+
+use crate::analysis::{
+    self, Analysis, AnalysisEvent, IdentJob, Method, ModelResult, Structure, TuneChoice, TuneJob,
+    TuneResult,
+};
+use crate::args::{Args, StartTab};
+use crate::files::{self, Detected, FileReply, Pick};
+use crate::io::{IoCmd, IoEvent, IoHandle};
+use crate::settings::Settings;
+use crate::store::Store;
+use crate::worker::{
+    self, PlayState, SourceInfo, SourceKind, SourceSpec, Wake, WorkerCmd, WorkerEvent, WorkerHandle,
+};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use lt_core::config::{LoopConfig, LoopId, LoopKind, SignalKind};
+use lt_core::session::SessionMeta;
+use lt_core::time::format_utc;
+use lt_core::units::{Eu, Percent, Seconds};
+use lt_sim::controller::IdealGains;
+use lt_sim::process::ProcessModel;
+use lt_tuning::envelope::ModelErrors;
+use lt_tuning::presets;
+use lt_tuning::rules::Rule;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+/// Longest the UI spends draining channels in one frame.
+pub const DRAIN_BUDGET: Duration = Duration::from_millis(4);
+
+/// Frames longer than this are logged.
+const SLOW_FRAME: Duration = Duration::from_millis(100);
+
+/// Tabs. Health, Test, Verify and Report arrive in later milestones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    /// Trends.
+    Trend,
+    /// Model identification.
+    Model,
+    /// Tuning.
+    Tune,
+    /// Loop health (M4).
+    Health,
+    /// Step tests (M5).
+    Test,
+    /// Verification (M5).
+    Verify,
+    /// Reports (M6).
+    Report,
+}
+
+impl Tab {
+    /// Tabs in display order with their availability note.
+    pub const ALL: [(Tab, &'static str, Option<&'static str>); 7] = [
+        (Tab::Trend, "Trend", None),
+        (Tab::Model, "Model", None),
+        (Tab::Tune, "Tune", None),
+        (
+            Tab::Health,
+            "Health",
+            Some("Loop health diagnostics arrive in M4."),
+        ),
+        (Tab::Test, "Test", Some("Guided step tests arrive in M5.")),
+        (
+            Tab::Verify,
+            "Verify",
+            Some("Before/after verification arrives in M5."),
+        ),
+        (Tab::Report, "Report", Some("Reports arrive in M6.")),
+    ];
+}
+
+/// The open source.
+pub struct Active {
+    /// What was opened.
+    pub spec: SourceSpec,
+    /// Worker.
+    pub handle: WorkerHandle,
+    /// Set once the worker reports it.
+    pub info: Option<SourceInfo>,
+    /// Playback state.
+    pub play: Option<PlayState>,
+    /// A recording reached its end.
+    pub finished: bool,
+    /// Rows received.
+    pub rows: u64,
+}
+
+/// Trend view state.
+#[derive(Debug, Clone)]
+pub struct TrendView {
+    /// Keep the latest data in view.
+    pub follow: bool,
+    /// Width of the view while following, seconds.
+    pub window_s: f64,
+    /// Visible x range reported by the plot last frame.
+    pub visible: Option<(f64, f64)>,
+    /// Cursor A, source seconds.
+    pub cursor_a: Option<f64>,
+    /// Cursor B, source seconds.
+    pub cursor_b: Option<f64>,
+    /// Show every loop in a grid (in % of span).
+    pub overview: bool,
+    /// Set the view to `visible` once (the "All" button).
+    pub force_all: bool,
+    /// Replay position while the seek slider is dragged.
+    pub seek: Option<f64>,
+}
+
+impl TrendView {
+    fn new(window_s: f64) -> Self {
+        Self {
+            follow: true,
+            window_s,
+            visible: None,
+            cursor_a: None,
+            cursor_b: None,
+            overview: false,
+            force_all: false,
+            seek: None,
+        }
+    }
+
+    /// The A–B selection, ordered, if both cursors are set.
+    pub fn selection(&self) -> Option<(f64, f64)> {
+        match (self.cursor_a, self.cursor_b) {
+            (Some(a), Some(b)) if (a - b).abs() > 0.0 => Some((a.min(b), a.max(b))),
+            _ => None,
+        }
+    }
+}
+
+/// How the tuning target is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceKind {
+    /// Slow preset.
+    Slow,
+    /// Medium preset.
+    Medium,
+    /// Fast preset.
+    Fast,
+    /// A named rule.
+    Rule,
+    /// Current gains.
+    Current,
+    /// Gains typed in.
+    Manual,
+}
+
+/// The model used for tuning and where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelChoice {
+    /// Model in % of span and seconds.
+    pub model: ProcessModel,
+    /// Where it came from.
+    pub source: String,
+}
+
+/// Per-loop analysis state.
+#[derive(Debug, Clone)]
+pub struct LoopState {
+    /// Identification window, source seconds.
+    pub window: Option<(f64, f64)>,
+    /// Method.
+    pub method: Method,
+    /// Structure.
+    pub structure: Structure,
+    /// Running identification.
+    pub ident_pending: Option<(u64, Instant)>,
+    /// Last identification.
+    pub ident: Option<Box<ModelResult>>,
+    /// Last identification error.
+    pub ident_error: Option<String>,
+    /// Fit shown.
+    pub fit: usize,
+    /// Model for tuning.
+    pub model: Option<ModelChoice>,
+    /// Operating point PV, % of span.
+    pub y0: f64,
+    /// Operating point CV, % of span.
+    pub u0: f64,
+    /// Tuning choice.
+    pub choice: ChoiceKind,
+    /// Rule for [`ChoiceKind::Rule`].
+    pub rule: Rule,
+    /// λ for tunable rules, seconds (`None` = medium preset value).
+    pub lambda: Option<f64>,
+    /// Manual gains: Kc, Ti seconds (0 = off), Td seconds.
+    pub manual: [f64; 3],
+    /// Running tune.
+    pub tune_pending: Option<u64>,
+    /// Last tune.
+    pub tune: Option<Box<TuneResult>>,
+    /// Last tune error.
+    pub tune_error: Option<String>,
+}
+
+impl LoopState {
+    fn new(cfg: &LoopConfig) -> Self {
+        let manual = cfg
+            .controller
+            .and_then(|s| analysis::current_gains(&s).ok())
+            .map_or([1.0, 60.0, 0.0], |g| {
+                [g.kc.get(), g.ti.map_or(0.0, |t| t.get()), g.td.get()]
+            });
+        Self {
+            window: None,
+            method: Method::Auto,
+            structure: Structure::Auto,
+            ident_pending: None,
+            ident: None,
+            ident_error: None,
+            fit: 0,
+            model: None,
+            y0: 50.0,
+            u0: 50.0,
+            choice: ChoiceKind::Medium,
+            rule: Rule::LambdaPi,
+            lambda: None,
+            manual,
+            tune_pending: None,
+            tune: None,
+            tune_error: None,
+        }
+    }
+}
+
+/// A status message.
+#[derive(Debug, Clone)]
+pub struct Message {
+    /// Text.
+    pub text: String,
+    /// It reports a failure.
+    pub error: bool,
+    /// When.
+    pub at: Instant,
+}
+
+/// Dialog state.
+#[derive(Debug, Clone, Default)]
+pub struct Dialogs {
+    /// Source dialog open.
+    pub source: bool,
+    /// Path typed in the source dialog.
+    pub path: String,
+    /// Simple CSV import form.
+    pub import: Option<ImportForm>,
+    /// Settings dialog open, with the values being edited.
+    pub settings: Option<Settings>,
+    /// About dialog open.
+    pub about: bool,
+}
+
+/// The simple CSV import form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportForm {
+    /// File.
+    pub path: PathBuf,
+    /// Header names.
+    pub header: Vec<String>,
+    /// Loop name.
+    pub loop_id: String,
+    /// Instruction.
+    pub kind: LoopKind,
+    /// Gain form.
+    pub form: lt_core::config::EquationForm,
+    /// Action.
+    pub action: lt_core::config::ControlAction,
+    /// PV span.
+    pub pv_lo: f64,
+    /// PV span.
+    pub pv_hi: f64,
+    /// PV unit.
+    pub pv_unit: String,
+    /// CV span.
+    pub cv_lo: f64,
+    /// CV span.
+    pub cv_hi: f64,
+    /// Update period, seconds.
+    pub period: f64,
+    /// Current gains are known.
+    pub has_gains: bool,
+    /// Gains in the instruction's members' units.
+    pub gains: [f64; 3],
+}
+
+impl ImportForm {
+    /// A form with defaults for `path`.
+    pub fn new(path: PathBuf, header: Vec<String>) -> Self {
+        let stem = path
+            .file_stem()
+            .map_or_else(|| "LOOP".into(), |s| s.to_string_lossy().into_owned());
+        Self {
+            path,
+            header,
+            loop_id: stem,
+            kind: LoopKind::Ppid,
+            form: lt_core::config::EquationForm::Dependent,
+            action: lt_core::config::ControlAction::Reverse,
+            pv_lo: 0.0,
+            pv_hi: 100.0,
+            pv_unit: String::new(),
+            cv_lo: 0.0,
+            cv_hi: 100.0,
+            period: 1.0,
+            has_gains: false,
+            gains: [1.0, 1.0, 0.0],
+        }
+    }
+}
+
+/// Frame-time statistics (CPU time of `logic` + `ui`).
+#[derive(Debug, Clone, Default)]
+pub struct FrameStats {
+    recent: VecDeque<f64>,
+    /// Every frame of a benchmark, seconds.
+    pub all: Vec<f64>,
+    /// Record into `all`.
+    pub recording: bool,
+}
+
+impl FrameStats {
+    fn push(&mut self, s: f64) {
+        if self.recent.len() >= 240 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(s);
+        if self.recording {
+            self.all.push(s);
+        }
+    }
+
+    /// 95th percentile of recent frames, seconds.
+    pub fn p95(&self) -> f64 {
+        percentile(self.recent.iter().copied().collect(), 0.95)
+    }
+}
+
+/// The `q` quantile (nearest rank) of `v`.
+pub fn percentile(mut v: Vec<f64>, q: f64) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(f64::total_cmp);
+    let i = ((q * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1;
+    v[i]
+}
+
+/// Steps of the `--demo` automation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DemoStep {
+    WaitOpen,
+    WaitData,
+    WaitModel,
+    WaitTune,
+    Done,
+}
+
+/// Phases of the `--bench` run (plan M2 §7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchPhase {
+    /// Waiting for the source's first rows.
+    Open,
+    /// Fast-forwarding until the trend buffer holds its full span.
+    Fill,
+    /// Real time, all-loop overview, no forced repaints: the idle repaint
+    /// rate and frame cost.
+    Idle,
+    /// Real time, repainting continuously and switching views every 2 s.
+    Stress,
+    /// Source paused; waiting for the spool row count.
+    Finish,
+}
+
+/// Longest wait for the buffer to fill before measuring anyway.
+const BENCH_FILL_LIMIT: Duration = Duration::from_secs(600);
+/// Longest wait for the pause and the spool row count at the end.
+const BENCH_FINISH_LIMIT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+struct Bench {
+    seconds: f64,
+    renderer: &'static str,
+    phase: BenchPhase,
+    phase_start: Instant,
+    first_t: Option<f64>,
+    fill_s: f64,
+    last_switch: Instant,
+    step: usize,
+    idle: Vec<f64>,
+    idle_s: f64,
+    stress: Vec<f64>,
+    stress_s: f64,
+    intervals: Vec<f64>,
+    /// Frame intervals by the view drawn in the earlier frame.
+    by_view: [Vec<f64>; 6],
+    last_frame: Option<Instant>,
+    query_sent: bool,
+    spool_rows: Option<u64>,
+    notes: Vec<String>,
+}
+
+impl Bench {
+    fn new(seconds: f64, software: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            seconds: seconds.max(4.0),
+            renderer: if software { "software (WARP)" } else { "GPU" },
+            phase: BenchPhase::Open,
+            phase_start: now,
+            first_t: None,
+            fill_s: 0.0,
+            last_switch: now,
+            step: 0,
+            idle: Vec::new(),
+            idle_s: 0.0,
+            stress: Vec::new(),
+            stress_s: 0.0,
+            intervals: Vec::new(),
+            by_view: Default::default(),
+            last_frame: None,
+            query_sent: false,
+            spool_rows: None,
+            notes: Vec::new(),
+        }
+    }
+
+    fn enter(&mut self, phase: BenchPhase) {
+        self.phase = phase;
+        self.phase_start = Instant::now();
+        self.last_switch = self.phase_start;
+    }
+}
+
+/// Application state.
+pub struct App {
+    /// Settings in force.
+    pub settings: Settings,
+    /// I/O worker.
+    pub io: IoHandle,
+    /// Analysis workers.
+    pub analysis: Analysis,
+    /// Wakes the UI from other threads.
+    pub wake: Wake,
+    /// Open source.
+    pub active: Option<Active>,
+    /// Trend buffer.
+    pub store: Store,
+    /// Selected loop (index into the source's loops).
+    pub selected: Option<usize>,
+    /// Tab.
+    pub tab: Tab,
+    /// Trend view.
+    pub trend: TrendView,
+    /// Analysis state per loop.
+    pub loops: HashMap<LoopId, LoopState>,
+    /// Dialogs.
+    pub dialogs: Dialogs,
+    /// Loop browser filter.
+    pub search: String,
+    /// Status messages, newest last.
+    pub messages: VecDeque<Message>,
+    /// Frame times.
+    pub frames: FrameStats,
+    files_tx: Sender<FileReply>,
+    files_rx: Receiver<FileReply>,
+    next_job: u64,
+    demo: Option<DemoStep>,
+    start_tab: Tab,
+    bench: Option<Bench>,
+    screenshot: Option<(PathBuf, f64, bool)>,
+    started: Instant,
+    frame_start: Option<Instant>,
+    logic_end: Option<Instant>,
+    theme_applied: Option<bool>,
+}
+
+impl App {
+    /// Creates the app and opens whatever the arguments ask for.
+    pub fn new(
+        settings: Settings,
+        io: IoHandle,
+        analysis: Analysis,
+        wake: Wake,
+        args: &Args,
+    ) -> Self {
+        let (files_tx, files_rx) = unbounded();
+        let start_tab = match args.tab {
+            StartTab::Trend => Tab::Trend,
+            StartTab::Model => Tab::Model,
+            StartTab::Tune => Tab::Tune,
+        };
+        let window = settings.trend_window_s;
+        let mut app = Self {
+            settings,
+            io,
+            analysis,
+            wake,
+            active: None,
+            store: Store::default(),
+            selected: None,
+            tab: if args.demo { Tab::Trend } else { start_tab },
+            trend: TrendView::new(window),
+            loops: HashMap::new(),
+            dialogs: Dialogs::default(),
+            search: String::new(),
+            messages: VecDeque::new(),
+            frames: FrameStats::default(),
+            files_tx,
+            files_rx,
+            next_job: 1,
+            demo: None,
+            start_tab,
+            bench: None,
+            screenshot: args
+                .screenshot
+                .clone()
+                .map(|p| (p, args.screenshot_after, false)),
+            started: Instant::now(),
+            frame_start: None,
+            logic_end: None,
+            theme_applied: None,
+        };
+        if let Some(s) = args.bench {
+            app.bench = Some(Bench::new(s, args.software_render));
+            let name = args.scenario.clone().unwrap_or_else(|| "ten-loops".into());
+            app.open(SourceSpec::Scenario(name));
+        } else if args.demo {
+            app.demo = Some(DemoStep::WaitOpen);
+            let name = args
+                .scenario
+                .clone()
+                .unwrap_or_else(|| "fopdt-basic".into());
+            app.open(SourceSpec::Scenario(name));
+        } else if let Some(s) = &args.scenario {
+            app.open(SourceSpec::Scenario(s.clone()));
+        } else if let Some(p) = &args.replay {
+            app.open(SourceSpec::Session(p.clone()));
+        } else {
+            app.dialogs.source = true;
+        }
+        app
+    }
+
+    /// Adds a status message (also logged).
+    pub fn note(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        if error {
+            tracing::warn!("{text}");
+        } else {
+            tracing::info!("{text}");
+        }
+        if self.messages.len() >= 50 {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(Message {
+            text,
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn job_id(&mut self) -> u64 {
+        self.next_job += 1;
+        self.next_job
+    }
+
+    /// Saves the settings through the I/O worker.
+    pub fn save_settings(&self) {
+        let _ = self
+            .io
+            .tx
+            .send(IoCmd::SaveSettings(Box::new(self.settings.clone())));
+    }
+
+    /// Opens a source, closing the current one.
+    pub fn open(&mut self, spec: SourceSpec) {
+        self.close_source();
+        let spool_dir = if self.settings.spool {
+            self.settings.effective_data_dir()
+        } else {
+            None
+        };
+        match worker::spawn(
+            spec.clone(),
+            self.io.tx.clone(),
+            spool_dir,
+            self.wake.clone(),
+        ) {
+            Ok(handle) => {
+                self.note(format!("Opening {}", spec.label()), false);
+                self.active = Some(Active {
+                    spec: spec.clone(),
+                    handle,
+                    info: None,
+                    play: None,
+                    finished: false,
+                    rows: 0,
+                });
+                self.dialogs.source = false;
+                let path = match &spec {
+                    SourceSpec::ScenarioFile(p) | SourceSpec::Session(p) => Some(p.clone()),
+                    SourceSpec::Simple { path, .. } => Some(path.clone()),
+                    SourceSpec::Scenario(_) => None,
+                };
+                if let Some(p) = path {
+                    self.settings.add_recent(p);
+                    self.save_settings();
+                }
+            }
+            Err(e) => self.note(e, true),
+        }
+    }
+
+    /// Stops the worker and clears all data.
+    pub fn close_source(&mut self) {
+        if let Some(a) = self.active.take() {
+            a.handle.stop();
+        }
+        self.store = Store::default();
+        self.loops.clear();
+        self.selected = None;
+        self.trend = TrendView::new(self.settings.trend_window_s);
+    }
+
+    /// Sends a command to the source worker.
+    pub fn command(&mut self, c: WorkerCmd) {
+        let mut failed = false;
+        if let Some(a) = &self.active {
+            if c == WorkerCmd::Play && a.finished {
+                // Replay from the start.
+                if let Some((t0, _)) = a.info.as_ref().and_then(|i| i.time_range) {
+                    let _ = a.handle.cmd.try_send(WorkerCmd::Seek(t0));
+                }
+            }
+            failed = a.handle.cmd.try_send(c).is_err();
+        }
+        if failed {
+            self.note("The source is not responding.", true);
+        }
+    }
+
+    /// Info of the open source.
+    pub fn info(&self) -> Option<&SourceInfo> {
+        self.active.as_ref()?.info.as_ref()
+    }
+
+    /// Configuration of the selected loop.
+    pub fn selected_config(&self) -> Option<&LoopConfig> {
+        self.info()?.loops.get(self.selected?)
+    }
+
+    /// Analysis state of the selected loop.
+    pub fn selected_state(&mut self) -> Option<&mut LoopState> {
+        let cfg = self.selected_config()?.clone();
+        Some(
+            self.loops
+                .entry(cfg.id.clone())
+                .or_insert_with(|| LoopState::new(&cfg)),
+        )
+    }
+
+    /// Asks for a file through the native dialog.
+    pub fn pick(&mut self, what: Pick) {
+        if files::HAS_DIALOG {
+            let start = self
+                .settings
+                .recent
+                .first()
+                .and_then(|p| p.parent().map(PathBuf::from));
+            files::pick_async(what, start, self.files_tx.clone(), self.wake.clone());
+        } else {
+            self.note(
+                "No file dialog on this platform: type the path or drop the file on the window.",
+                true,
+            );
+        }
+    }
+
+    /// Opens a file of any supported type (detected on a helper thread).
+    pub fn open_path(&mut self, path: PathBuf) {
+        files::detect_async(path, self.files_tx.clone(), self.wake.clone());
+    }
+
+    /// Extracts a loop's PV, SP, CV (% of span) and mode over a time range.
+    pub fn loop_window(&self, cfg: &LoopConfig, t0: f64, t1: f64) -> Option<WindowData> {
+        let s = &self.store;
+        let pv = s.signal(&cfg.id, SignalKind::Pv)?;
+        let cv = s.signal(&cfg.id, SignalKind::Cv)?;
+        let sp = s.signal(&cfg.id, SignalKind::Sp);
+        let mode = s.signal(&cfg.id, SignalKind::Mode);
+        let r = s.range(t0, t1);
+        let pvp = |v: f64| cfg.pv_span.to_percent(Eu::new(v)).get();
+        let pv_v: Vec<f64> = s.slice(pv, r.clone()).into_iter().map(pvp).collect();
+        let sp_v: Vec<f64> = match sp {
+            Some(c) => s.slice(c, r.clone()).into_iter().map(pvp).collect(),
+            None => pv_v.clone(),
+        };
+        Some(WindowData {
+            t: s.times(r.clone()),
+            pv: pv_v,
+            sp: sp_v,
+            cv: s
+                .slice(cv, r.clone())
+                .into_iter()
+                .map(|v| cfg.cv_span.to_percent(Eu::new(v)).get())
+                .collect(),
+            mode: mode.map(|c| s.slice(c, r)),
+        })
+    }
+
+    /// Starts identification of the selected loop over its window.
+    pub fn identify(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            return;
+        };
+        let Some(st) = self.loops.get(&cfg.id) else {
+            return;
+        };
+        let Some((t0, t1)) = st.window else {
+            self.note(
+                "Choose a window first (cursors A–B or the visible range).",
+                true,
+            );
+            return;
+        };
+        let (method, structure) = (st.method, st.structure);
+        let Some(w) = self.loop_window(&cfg, t0, t1) else {
+            self.note("This loop has no PV and CV data.", true);
+            return;
+        };
+        let id = self.job_id();
+        self.analysis.identify(IdentJob {
+            id,
+            config: cfg.clone(),
+            t: w.t,
+            sp: w.sp,
+            pv: w.pv,
+            cv: w.cv,
+            mode: w.mode,
+            method,
+            structure,
+        });
+        if let Some(st) = self.loops.get_mut(&cfg.id) {
+            st.ident_pending = Some((id, Instant::now()));
+            st.ident_error = None;
+        }
+    }
+
+    /// Uses fit `i` of the last identification for tuning.
+    pub fn use_fit(&mut self, loop_id: &LoopId, i: usize) {
+        let Some(st) = self.loops.get_mut(loop_id) else {
+            return;
+        };
+        let Some(r) = &st.ident else { return };
+        let Some(f) = r.fits.get(i) else { return };
+        // Operating point: the mean of the last tenth of the window.
+        let tail = |x: &[f64]| {
+            let n = (x.len() / 10).max(1);
+            let s = &x[x.len().saturating_sub(n)..];
+            s.iter().sum::<f64>() / s.len().max(1) as f64
+        };
+        st.y0 = tail(&r.pv).clamp(0.0, 100.0);
+        st.u0 = tail(&r.cv).clamp(0.0, 100.0);
+        st.model = Some(ModelChoice {
+            model: f.model,
+            source: format!(
+                "{} identified {}",
+                analysis::kind_name(f.kind),
+                if r.closed_loop {
+                    "in closed loop"
+                } else {
+                    "in open loop"
+                }
+            ),
+        });
+        st.fit = i;
+        self.request_tune();
+    }
+
+    /// Re-evaluates the selected loop's tuning.
+    pub fn request_tune(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            return;
+        };
+        let id = self.job_id();
+        let errors = ModelErrors {
+            gain: self.settings.envelope.gain_pct / 100.0,
+            tau: self.settings.envelope.tau_pct / 100.0,
+            theta: self.settings.envelope.theta_pct / 100.0,
+        };
+        let band = self.settings.settle_band_pct / 100.0;
+        let Some(st) = self.loops.get_mut(&cfg.id) else {
+            return;
+        };
+        let Some(m) = &st.model else { return };
+        let choice = match st.choice {
+            ChoiceKind::Slow => TuneChoice::Preset(presets::Speed::Slow),
+            ChoiceKind::Medium => TuneChoice::Preset(presets::Speed::Medium),
+            ChoiceKind::Fast => TuneChoice::Preset(presets::Speed::Fast),
+            ChoiceKind::Rule => TuneChoice::Rule(st.rule, st.lambda.map(Seconds::new)),
+            ChoiceKind::Current => TuneChoice::Current,
+            ChoiceKind::Manual => TuneChoice::Manual(IdealGains {
+                kc: lt_core::units::PercentPerPercent::new(st.manual[0]),
+                ti: (st.manual[1] > 0.0).then(|| Seconds::new(st.manual[1])),
+                td: Seconds::new(st.manual[2].max(0.0)),
+            }),
+        };
+        self.analysis.tune(TuneJob {
+            id,
+            config: cfg,
+            model: m.model,
+            choice,
+            y0: Percent::new(st.y0),
+            u0: Percent::new(st.u0),
+            errors,
+            band,
+        });
+        st.tune_pending = Some(id);
+    }
+
+    /// Exports the A–B selection (or the visible range) as a session CSV.
+    pub fn export(&mut self) {
+        let Some(info) = self.info().cloned() else {
+            return;
+        };
+        let range = self.trend.selection().or(self.trend.visible);
+        let Some((t0, t1)) = range else {
+            self.note("Nothing to export yet.", true);
+            return;
+        };
+        let rows = self.store.rows(self.store.range(t0, t1));
+        if rows.is_empty() {
+            self.note("No data in the selected range.", true);
+            return;
+        }
+        let Some(dir) = self.settings.effective_data_dir() else {
+            self.note("No data folder: set one in Settings.", true);
+            return;
+        };
+        let stamp = format_utc(SystemTime::now())
+            .replace([':', '-'], "")
+            .replace('.', "_");
+        let safe: String = info
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let path = dir.join("exports").join(format!("{stamp}_{safe}.csv"));
+        let meta = SessionMeta {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            controller: info.identity.clone(),
+            poll_period_s: info.period.get(),
+            loops: info.loops.clone(),
+        };
+        let _ = self.io.tx.send(IoCmd::Export {
+            path,
+            meta: Box::new(meta),
+            columns: self.store.columns().to_vec(),
+            rows,
+        });
+    }
+
+    // ------------------------------------------------------------ per frame
+
+    /// Everything that is not drawing. Called by eframe before `ui`.
+    pub fn frame_logic(&mut self, ctx: &egui::Context) {
+        self.frame_start = Some(Instant::now());
+        if self.theme_applied != Some(self.settings.dark) {
+            ctx.set_theme(if self.settings.dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            self.theme_applied = Some(self.settings.dark);
+        }
+        let deadline = Instant::now() + DRAIN_BUDGET;
+        if !self.drain(deadline) {
+            ctx.request_repaint();
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        for p in dropped {
+            self.open_path(p);
+        }
+        self.keys(ctx);
+        self.automate(ctx);
+        self.logic_end = Some(Instant::now());
+    }
+
+    /// Records the frame time. Called by eframe after `ui`. A frame over
+    /// [`SLOW_FRAME`] is logged with the time spent in each phase (plan
+    /// §7.2 frame watchdog).
+    pub fn frame_end(&mut self) {
+        let now = Instant::now();
+        if let Some(s) = self.frame_start.take() {
+            let total = now - s;
+            self.frames.push(total.as_secs_f64());
+            if total > SLOW_FRAME {
+                let logic = self
+                    .logic_end
+                    .map_or(total, |l| l.saturating_duration_since(s));
+                tracing::warn!(
+                    "slow frame: {} ms (logic and channel drain {} ms, drawing {} ms) on the {:?} tab",
+                    total.as_millis(),
+                    logic.as_millis(),
+                    total.saturating_sub(logic).as_millis(),
+                    self.tab
+                );
+            }
+        }
+        self.logic_end = None;
+    }
+
+    /// Drains every channel until empty or `deadline`. Returns `false` if
+    /// work was left for the next frame.
+    pub fn drain(&mut self, deadline: Instant) -> bool {
+        // Source worker.
+        while let Some(Ok(e)) = self.active.as_ref().map(|a| a.handle.events.try_recv()) {
+            self.on_worker(e);
+            if Instant::now() > deadline {
+                return false;
+            }
+        }
+        while let Ok(e) = self.analysis.rx.try_recv() {
+            self.on_analysis(e);
+        }
+        while let Ok(e) = self.io.rx.try_recv() {
+            match e {
+                IoEvent::Wrote(p) => self.note(format!("Saved {}", p.display()), false),
+                IoEvent::Spooled { id, rows } => {
+                    let ours = self.info().and_then(|i| i.spool_id) == Some(id);
+                    if let Some(b) = self.bench.as_mut().filter(|_| ours) {
+                        b.spool_rows = Some(rows);
+                    }
+                }
+                IoEvent::Error(e) => self.note(e, true),
+            }
+        }
+        while let Ok(r) = self.files_rx.try_recv() {
+            self.on_file(r);
+        }
+        true
+    }
+
+    fn on_worker(&mut self, e: WorkerEvent) {
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        match e {
+            WorkerEvent::Opened(info) => {
+                let warnings = info.warnings.clone();
+                let msg = format!(
+                    "Opened {} ({} loop{}, period {})",
+                    info.name,
+                    info.loops.len(),
+                    if info.loops.len() == 1 { "" } else { "s" },
+                    crate::plot::duration(info.period.get())
+                );
+                let store = Store::new(
+                    info.columns.clone(),
+                    info.period.get(),
+                    self.settings.buffer_hours,
+                );
+                let n = info.loops.len();
+                a.info = Some(*info);
+                self.store = store;
+                self.selected = (n > 0).then_some(0);
+                // A source with several loops opens on the overview.
+                self.trend.overview = n > 1;
+                self.note(msg, false);
+                for w in warnings {
+                    self.note(w, true);
+                }
+            }
+            WorkerEvent::Rows(rows) => {
+                a.rows += rows.len() as u64;
+                self.store.push(&rows);
+            }
+            WorkerEvent::Reset => {
+                a.finished = false;
+                self.store.clear();
+            }
+            WorkerEvent::State(s) => a.play = Some(s),
+            WorkerEvent::Finished => {
+                a.finished = true;
+                self.note("End of recording.", false);
+            }
+            WorkerEvent::Failed(e) => {
+                self.note(format!("Source stopped: {e}"), true);
+                if let Some(a) = self.active.take() {
+                    a.handle.stop();
+                }
+            }
+        }
+    }
+
+    fn on_analysis(&mut self, e: AnalysisEvent) {
+        match e {
+            AnalysisEvent::Model(r) => {
+                let (id, res) = match r {
+                    Ok(m) => (m.id, Ok(m)),
+                    Err((id, e)) => (id, Err(e)),
+                };
+                let Some((lid, st)) = self
+                    .loops
+                    .iter_mut()
+                    .find(|(_, s)| s.ident_pending.is_some_and(|(p, _)| p == id))
+                else {
+                    return;
+                };
+                let lid = lid.clone();
+                st.ident_pending = None;
+                match res {
+                    Ok(m) => {
+                        st.fit = m.best;
+                        st.ident = Some(m);
+                        st.ident_error = None;
+                    }
+                    Err(e) => st.ident_error = Some(e),
+                }
+                if self.demo == Some(DemoStep::WaitModel) {
+                    let best = self
+                        .loops
+                        .get(&lid)
+                        .and_then(|s| s.ident.as_ref())
+                        .map(|m| m.best);
+                    if let Some(b) = best {
+                        self.use_fit(&lid, b);
+                    }
+                    self.demo = Some(DemoStep::WaitTune);
+                }
+            }
+            AnalysisEvent::Tune(r) => {
+                let (id, res) = match r {
+                    Ok(t) => (t.id, Ok(t)),
+                    Err((id, e)) => (id, Err(e)),
+                };
+                let Some(st) = self.loops.values_mut().find(|s| s.tune_pending == Some(id)) else {
+                    return;
+                };
+                st.tune_pending = None;
+                match res {
+                    Ok(t) => {
+                        st.tune = Some(t);
+                        st.tune_error = None;
+                    }
+                    Err(e) => st.tune_error = Some(e),
+                }
+                if self.demo == Some(DemoStep::WaitTune) {
+                    self.tab = self.start_tab;
+                    self.demo = Some(DemoStep::Done);
+                }
+            }
+        }
+    }
+
+    fn on_file(&mut self, r: FileReply) {
+        match r {
+            FileReply::Detected(Detected::Scenario(p)) => self.open(SourceSpec::ScenarioFile(p)),
+            FileReply::Detected(Detected::Session(p)) => self.open(SourceSpec::Session(p)),
+            FileReply::Detected(Detected::Simple(p, h)) => {
+                self.dialogs.import = Some(ImportForm::new(p, h));
+            }
+            FileReply::Detected(Detected::DataDir(p)) => {
+                if let Some(s) = self.dialogs.settings.as_mut() {
+                    s.data_dir = Some(p);
+                }
+            }
+            FileReply::Cancelled => {}
+            FileReply::Error(e) => self.note(e, true),
+        }
+    }
+
+    fn keys(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if pressed(Modifiers::COMMAND, Key::O) {
+            self.dialogs.source = true;
+        }
+        if pressed(Modifiers::NONE, Key::Space) {
+            let playing = self
+                .active
+                .as_ref()
+                .and_then(|a| a.play)
+                .is_some_and(|p| p.playing);
+            self.command(if playing {
+                WorkerCmd::Pause
+            } else {
+                WorkerCmd::Play
+            });
+        }
+        if pressed(Modifiers::NONE, Key::F) {
+            self.trend.follow = !self.trend.follow;
+        }
+        if pressed(Modifiers::NONE, Key::O) {
+            self.trend.overview = !self.trend.overview;
+        }
+        for (k, t) in [
+            (Key::Num1, Tab::Trend),
+            (Key::Num2, Tab::Model),
+            (Key::Num3, Tab::Tune),
+        ] {
+            if pressed(Modifiers::NONE, k) {
+                self.tab = t;
+            }
+        }
+        if pressed(Modifiers::NONE, Key::Escape) {
+            self.dialogs.source = false;
+            self.dialogs.about = false;
+            self.dialogs.import = None;
+            self.dialogs.settings = None;
+        }
+        let n = self.info().map_or(0, |i| i.loops.len());
+        if n > 0 {
+            if pressed(Modifiers::NONE, Key::ArrowDown) {
+                self.selected = Some(self.selected.map_or(0, |s| (s + 1).min(n - 1)));
+            }
+            if pressed(Modifiers::NONE, Key::ArrowUp) {
+                self.selected = Some(self.selected.map_or(0, |s| s.saturating_sub(1)));
+            }
+        }
+    }
+
+    /// Demo, benchmark and screenshot steps.
+    fn automate(&mut self, ctx: &egui::Context) {
+        if let Some(step) = self.demo {
+            self.demo_step(step);
+            if self.demo != Some(DemoStep::Done) {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if self.bench.is_some() {
+            self.bench_step(ctx);
+        }
+        if let Some((path, after, sent)) = self.screenshot.clone()
+            && !sent
+        {
+            if self.started.elapsed().as_secs_f64() >= after {
+                let io = self.io.tx.clone();
+                let ctx2 = ctx.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::ScreenshotCallback::new(move |img| {
+                        let rgba = img.as_raw().to_vec();
+                        let [width, height] = img.resolution();
+                        let _ = io.send(IoCmd::WriteBmp {
+                            path,
+                            width,
+                            height,
+                            rgba,
+                        });
+                        ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }),
+                ));
+                if let Some(s) = self.screenshot.as_mut() {
+                    s.2 = true;
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn demo_step(&mut self, step: DemoStep) {
+        match step {
+            DemoStep::WaitOpen => {
+                if self.info().is_some() {
+                    self.command(WorkerCmd::FastForward(Seconds::new(150.0)));
+                    self.demo = Some(DemoStep::WaitData);
+                }
+            }
+            DemoStep::WaitData => {
+                let ff_done = self
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.play)
+                    .is_some_and(|p| p.fast_forward_to.is_none());
+                let enough = self.store.span().is_some_and(|(a, b)| b - a >= 149.0);
+                if ff_done && enough {
+                    let (a, b) = self.store.span().unwrap_or((0.0, 150.0));
+                    self.trend.cursor_a = Some(a + 5.0);
+                    self.trend.cursor_b = Some(b);
+                    if let Some(st) = self.selected_state() {
+                        st.window = Some((a + 5.0, b));
+                    }
+                    self.tab = Tab::Model;
+                    self.identify();
+                    self.demo = Some(DemoStep::WaitModel);
+                }
+            }
+            DemoStep::WaitModel | DemoStep::WaitTune | DemoStep::Done => {}
+        }
+    }
+
+    /// One frame of the benchmark state machine ([`BenchPhase`]).
+    fn bench_step(&mut self, ctx: &egui::Context) {
+        let Some(phase) = self.bench.as_ref().map(|b| b.phase) else {
+            return;
+        };
+        let rows = self.active.as_ref().map_or(0, |a| a.rows);
+        let play = self.active.as_ref().and_then(|a| a.play);
+        let (period, loops, spool_id) = self.info().map_or((0.25, 1, None), |i| {
+            (i.period.get(), i.loops.len().max(1), i.spool_id)
+        });
+        let span_wanted = self.settings.buffer_hours * 3600.0;
+        match phase {
+            BenchPhase::Open => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                if self.info().is_some() && rows > 0 {
+                    let first = self.store.span().map(|(a, _)| a);
+                    self.command(WorkerCmd::FastForward(Seconds::new(span_wanted)));
+                    if let Some(b) = self.bench.as_mut() {
+                        b.first_t = first;
+                        b.enter(BenchPhase::Fill);
+                    }
+                }
+            }
+            BenchPhase::Fill => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                let span = self.store.span().map_or(0.0, |(a, b)| b - a);
+                let full = self.store.is_full() || span >= span_wanted - 2.0 * period;
+                let running = play.is_some_and(|p| p.fast_forward_to.is_some());
+                let Some(b) = self.bench.as_mut() else { return };
+                let waited = b.phase_start.elapsed();
+                let timed_out = waited > BENCH_FILL_LIMIT;
+                if (full && !running) || timed_out {
+                    if timed_out {
+                        b.notes
+                            .push("The buffer did not fill within 600 s; measured anyway.".into());
+                    }
+                    b.fill_s = waited.as_secs_f64();
+                    b.enter(BenchPhase::Idle);
+                    self.tab = Tab::Trend;
+                    self.trend.overview = loops > 1;
+                    self.trend.follow = true;
+                    self.frames.all.clear();
+                    self.frames.recording = true;
+                }
+            }
+            BenchPhase::Idle => {
+                // Only data arrivals repaint; this timer just keeps the bench
+                // moving if data stops.
+                ctx.request_repaint_after(Duration::from_secs(1));
+                let Some(b) = self.bench.as_mut() else { return };
+                let elapsed = b.phase_start.elapsed().as_secs_f64();
+                if elapsed >= b.seconds / 2.0 {
+                    b.idle = std::mem::take(&mut self.frames.all);
+                    b.idle_s = elapsed;
+                    b.enter(BenchPhase::Stress);
+                    // Give the Model and Tune views something to draw: the
+                    // demo steps identify the last 10 minutes and tune.
+                    if let Some((_, t1)) = self.store.span() {
+                        if let Some(st) = self.selected_state() {
+                            st.window = Some((t1 - 600.0, t1));
+                        }
+                        self.identify();
+                        self.demo = Some(DemoStep::WaitModel);
+                    }
+                }
+            }
+            BenchPhase::Stress => {
+                ctx.request_repaint();
+                let Some(b) = self.bench.as_mut() else { return };
+                let now = Instant::now();
+                if let Some(prev) = b.last_frame {
+                    let d = (now - prev).as_secs_f64();
+                    b.intervals.push(d);
+                    if let Some(v) = b.by_view.get_mut(b.step % 6) {
+                        v.push(d);
+                    }
+                }
+                b.last_frame = Some(now);
+                let elapsed = b.phase_start.elapsed().as_secs_f64();
+                if elapsed >= b.seconds / 2.0 {
+                    b.stress = std::mem::take(&mut self.frames.all);
+                    b.stress_s = elapsed;
+                    b.enter(BenchPhase::Finish);
+                    self.frames.recording = false;
+                    self.command(WorkerCmd::Pause);
+                    return;
+                }
+                if b.last_switch.elapsed() < Duration::from_secs(2) {
+                    return;
+                }
+                b.last_switch = now;
+                b.step += 1;
+                let step = b.step;
+                let all = self.store.span();
+                match step % 6 {
+                    0 => {
+                        self.tab = Tab::Trend;
+                        self.trend.overview = loops > 1;
+                        self.trend.follow = true;
+                    }
+                    1 => {
+                        // Every loop over the whole buffer: the most points.
+                        self.tab = Tab::Trend;
+                        self.trend.overview = loops > 1;
+                        self.trend.follow = false;
+                        self.trend.visible = all;
+                        self.trend.force_all = true;
+                    }
+                    2 => {
+                        self.tab = Tab::Trend;
+                        self.trend.overview = false;
+                        self.trend.follow = true;
+                        self.selected = Some((step / 6) % loops);
+                    }
+                    3 => {
+                        self.tab = Tab::Trend;
+                        self.trend.overview = false;
+                        self.trend.follow = false;
+                        self.trend.visible = all;
+                        self.trend.force_all = true;
+                    }
+                    4 => self.tab = Tab::Model,
+                    _ => self.tab = Tab::Tune,
+                }
+            }
+            BenchPhase::Finish => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                let paused = play.is_some_and(|p| !p.playing);
+                let Some(b) = self.bench.as_mut() else { return };
+                let timed_out = b.phase_start.elapsed() > BENCH_FINISH_LIMIT;
+                if paused && !b.query_sent {
+                    // Every row the worker sent before pausing is now in the
+                    // store and queued at the I/O worker ahead of this query.
+                    if let Some(id) = spool_id {
+                        let _ = self.io.tx.send(IoCmd::SpoolCount(id));
+                    }
+                    b.query_sent = true;
+                }
+                let answered = b.spool_rows.is_some() || spool_id.is_none();
+                if !(timed_out || (b.query_sent && answered)) {
+                    return;
+                }
+                if timed_out && !paused {
+                    b.notes.push(
+                        "The source did not confirm the pause; row counts may differ.".into(),
+                    );
+                }
+                let report = self.bench_report(rows, period);
+                println!("{report}");
+                if let Some(dir) = self.settings.effective_data_dir() {
+                    let stamp = format_utc(SystemTime::now())
+                        .replace([':', '-'], "")
+                        .replace('.', "_");
+                    let _ = self.io.tx.send(IoCmd::WriteText {
+                        path: dir.join("bench").join(format!("bench_{stamp}.txt")),
+                        text: report,
+                    });
+                }
+                self.bench = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// The benchmark result against the plan M2 §7.1 criteria.
+    fn bench_report(&self, rows: u64, period: f64) -> String {
+        let Some(b) = self.bench.as_ref() else {
+            return String::new();
+        };
+        let ms = |s: f64| s * 1000.0;
+        let max = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
+        let stats = |v: &[f64]| {
+            format!(
+                "p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+                ms(percentile(v.to_vec(), 0.5)),
+                ms(percentile(v.to_vec(), 0.95)),
+                ms(percentile(v.to_vec(), 0.99)),
+                ms(max(v)),
+            )
+        };
+        let all: Vec<f64> = b.idle.iter().chain(&b.stress).copied().collect();
+        let p95 = percentile(all.clone(), 0.95);
+        let worst = max(&all);
+        let idle_hz = b.idle.len() as f64 / b.idle_s.max(1e-9);
+        let span = self.store.span();
+        let expected = match (b.first_t, span) {
+            (Some(first), Some((_, last))) => Some(((last - first) / period).round() as u64 + 1),
+            _ => None,
+        };
+        let jitter = self.store.jitter();
+        let mb = self.store.bytes() as f64 / (1024.0 * 1024.0);
+        let spool_check = match (self.info().and_then(|i| i.spool_id), b.spool_rows) {
+            (None, _) => (
+                "spool rows = rows received: not checked (spooling is off)".to_owned(),
+                None,
+            ),
+            (Some(_), None) => (
+                "spool rows = rows received: no answer from the I/O worker".to_owned(),
+                Some(false),
+            ),
+            (Some(_), Some(n)) => (
+                format!("spool rows = rows received: {n} written"),
+                Some(n == rows),
+            ),
+        };
+        let mark = |ok: bool| if ok { "PASS" } else { "FAIL" };
+        let checks: Vec<(String, Option<bool>)> = vec![
+            (
+                format!("frame CPU p95 <= 16 ms: {:.2} ms", ms(p95)),
+                Some(p95 <= 0.016),
+            ),
+            (
+                format!("frame CPU max <= 100 ms: {:.2} ms", ms(worst)),
+                Some(worst <= 0.1),
+            ),
+            (
+                format!("idle repaint rate <= 5 Hz: {idle_hz:.1} Hz"),
+                Some(idle_hz <= 5.0),
+            ),
+            (
+                format!(
+                    "no rows lost: received {rows}, expected {} from the time span, \
+                     largest sample interval {}",
+                    expected.map_or("unknown".into(), |e| e.to_string()),
+                    crate::plot::duration(jitter.max)
+                ),
+                expected.map(|e| e == rows && jitter.max <= 1.5 * period),
+            ),
+            spool_check,
+            (
+                format!("trend buffer memory <= 300 MB: {mb:.0} MB"),
+                Some(mb <= 300.0),
+            ),
+        ];
+        let pass = checks.iter().all(|(_, ok)| ok.unwrap_or(true));
+        let mut out = format!(
+            "LoopAdvisor {} frame-time benchmark (plan M2 section 7.1)\n\
+             renderer: {}\n\
+             source: {}, {} loops, {} columns, period {}\n\
+             buffer: {} of {} rows, {} of data\n\
+             fill: {:.1} s to fast-forward {}\n\
+             idle (real time, all-loop overview, no input), {:.1} s: {} frames, {idle_hz:.1} Hz; frame CPU {}\n\
+             stress (continuous repaint, view switched every 2 s), {:.1} s: {} frames, {:.1} fps; frame CPU {}; \
+             frame interval (includes rendering) {}\n",
+            env!("CARGO_PKG_VERSION"),
+            b.renderer,
+            self.info().map_or("none".into(), |i| i.name.clone()),
+            self.info().map_or(0, |i| i.loops.len()),
+            self.store.columns().len(),
+            crate::plot::duration(period),
+            self.store.len(),
+            self.store.capacity(),
+            crate::plot::duration(span.map_or(0.0, |(a, z)| z - a)),
+            b.fill_s,
+            crate::plot::duration(self.settings.buffer_hours * 3600.0),
+            b.idle_s,
+            b.idle.len(),
+            stats(&b.idle),
+            b.stress_s,
+            b.stress.len(),
+            b.stress.len() as f64 / b.stress_s.max(1e-9),
+            stats(&b.stress),
+            stats(&b.intervals),
+        );
+        const VIEWS: [&str; 6] = [
+            "overview, following",
+            "overview, whole buffer",
+            "one loop, following",
+            "one loop, whole buffer",
+            "Model",
+            "Tune",
+        ];
+        out.push_str("frame interval by view (stress):\n");
+        for (name, v) in VIEWS.iter().zip(&b.by_view) {
+            if !v.is_empty() {
+                out.push_str(&format!(
+                    "  {name}: p50 {:.1} ms, p95 {:.1} ms ({} frames)\n",
+                    ms(percentile(v.clone(), 0.5)),
+                    ms(percentile(v.clone(), 0.95)),
+                    v.len()
+                ));
+            }
+        }
+        out.push_str("criteria:\n");
+        for (text, ok) in &checks {
+            out.push_str(&format!("  {} {text}\n", ok.map_or("----", |o| mark(o))));
+        }
+        for n in &b.notes {
+            out.push_str(&format!("note: {n}\n"));
+        }
+        out.push_str(
+            "Process memory is not measured here; check the private working set in Task Manager.\n",
+        );
+        out.push_str(&format!("result: {}\n", mark(pass)));
+        out
+    }
+
+    /// Clean shutdown: stop the worker and the I/O thread.
+    pub fn shutdown(&mut self) {
+        if let Some(a) = self.active.take() {
+            a.handle.stop();
+        }
+        let _ = self.io.tx.send(IoCmd::Shutdown);
+    }
+
+    /// Attaches a hand-made worker (tests).
+    #[cfg(test)]
+    pub fn attach_for_test(&mut self, handle: WorkerHandle) {
+        self.active = Some(Active {
+            spec: SourceSpec::Scenario("test".into()),
+            handle,
+            info: None,
+            play: None,
+            finished: false,
+            rows: 0,
+        });
+    }
+
+    /// The source kind, if a source is open.
+    pub fn kind(&self) -> Option<SourceKind> {
+        self.info().map(|i| i.kind)
+    }
+}
+
+/// A loop's data over a window, % of span.
+#[derive(Debug, Clone)]
+pub struct WindowData {
+    /// Times.
+    pub t: Vec<f64>,
+    /// PV.
+    pub pv: Vec<f64>,
+    /// SP.
+    pub sp: Vec<f64>,
+    /// CV.
+    pub cv: Vec<f64>,
+    /// Mode codes.
+    pub mode: Option<Vec<f64>>,
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        crate::ui::draw(self, ui);
+        self.frame_end();
+    }
+
+    fn on_exit(&mut self) {
+        self.shutdown();
+    }
+}

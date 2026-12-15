@@ -3,9 +3,11 @@
 //! ```text
 //! cargo xtask check-readonly   source tripwire for the read-only guarantee
 //! cargo xtask deny-fixture     proves the cargo-deny plctag ban fires
+//! cargo xtask check-ui-nonblocking  no blocking calls in UI-thread code
 //! cargo xtask ci               every check in CLAUDE.md §4, stops at the first failure
 //! ```
 
+mod nonblocking;
 mod readonly;
 
 use std::path::{Path, PathBuf};
@@ -34,6 +36,35 @@ fn check_readonly() -> Result<(), String> {
         }
         Err(format!(
             "check-readonly: {} forbidden identifier(s) found",
+            violations.len()
+        ))
+    }
+}
+
+fn check_ui_nonblocking() -> Result<(), String> {
+    // The scanner must fire on the planted fixture before its silence on the
+    // real code means anything.
+    let planted = nonblocking::scan_file(&nonblocking::fixture()).map_err(|e| e.to_string())?;
+    if planted.len() < 5 {
+        return Err(format!(
+            "check-ui-nonblocking: the scanner missed planted blocking calls ({} found)",
+            planted.len()
+        ));
+    }
+    let files = nonblocking::ui_files(&workspace_root()).map_err(|e| e.to_string())?;
+    let violations = nonblocking::scan(&files).map_err(|e| e.to_string())?;
+    if violations.is_empty() {
+        println!(
+            "check-ui-nonblocking: OK ({} UI files, no blocking calls)",
+            files.len()
+        );
+        Ok(())
+    } else {
+        for v in &violations {
+            eprintln!("{v}");
+        }
+        Err(format!(
+            "check-ui-nonblocking: {} blocking call(s) in UI-thread code",
             violations.len()
         ))
     }
@@ -120,6 +151,8 @@ fn ci() -> Result<(), String> {
     check_readonly()?;
     println!("==> deny-fixture");
     deny_fixture()?;
+    println!("==> check-ui-nonblocking");
+    check_ui_nonblocking()?;
     println!("ci: all checks passed");
     Ok(())
 }
@@ -129,9 +162,12 @@ fn main() -> ExitCode {
     let result = match task.as_str() {
         "check-readonly" => check_readonly(),
         "deny-fixture" => deny_fixture(),
+        "check-ui-nonblocking" => check_ui_nonblocking(),
         "ci" => ci(),
         _ => {
-            eprintln!("usage: cargo xtask <check-readonly | deny-fixture | ci>");
+            eprintln!(
+                "usage: cargo xtask <check-readonly | deny-fixture | check-ui-nonblocking | ci>"
+            );
             return ExitCode::from(2);
         }
     };

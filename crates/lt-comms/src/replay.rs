@@ -10,8 +10,8 @@
 //!   configuration because the file has none. Historian compression distorts
 //!   identification data; the UI must warn about that (M2).
 //!
-//! M0 reads the whole file into memory and plays it as fast as it is read.
-//! Speed control, pause and seeking come in M2.
+//! The whole file is read into memory. Pacing (speed, pause) is the
+//! caller's job; [`ReadOnlySource::seek`] moves the read position.
 
 use crate::source::{ReadOnlySource, SourceError};
 use lt_core::config::{
@@ -20,23 +20,11 @@ use lt_core::config::{
 };
 use lt_core::time::parse_utc;
 use lt_core::units::Seconds;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Contents of `<session>.meta.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionMeta {
-    /// Version of LoopAdvisor that wrote the session.
-    pub app_version: String,
-    /// Controller identity.
-    pub controller: ControllerIdentity,
-    /// Poll period in seconds.
-    pub poll_period_s: f64,
-    /// Loop configuration snapshots.
-    pub loops: Vec<LoopConfig>,
-}
+pub use lt_core::session::SessionMeta;
 
 /// A source that plays back a CSV file.
 #[derive(Debug)]
@@ -49,6 +37,9 @@ pub struct ReplaySource {
     next: usize,
     meta: Option<SessionMeta>,
     configs: BTreeMap<LoopId, LoopConfig>,
+    /// Column indices of the last requested signal list, so that replaying
+    /// many rows does not search the columns for every row.
+    index_cache: Option<(Vec<SignalId>, Vec<usize>)>,
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> SourceError {
@@ -162,6 +153,7 @@ impl ReplaySource {
             next: 0,
             meta,
             configs,
+            index_cache: None,
         })
     }
 
@@ -225,6 +217,7 @@ impl ReplaySource {
             next: 0,
             meta: None,
             configs,
+            index_cache: None,
         })
     }
 
@@ -299,20 +292,28 @@ impl ReadOnlySource for ReplaySource {
     }
 
     fn read_samples(&mut self, signals: &[SignalId]) -> Result<Sample, SourceError> {
-        let mut idx = Vec::with_capacity(signals.len());
-        for s in signals {
-            let j = self
-                .columns
-                .iter()
-                .position(|c| c == s)
-                .ok_or_else(|| SourceError::UnknownSignal(s.clone()))?;
-            idx.push(j);
+        let cached = self
+            .index_cache
+            .as_ref()
+            .is_some_and(|(sig, _)| sig.as_slice() == signals);
+        if !cached {
+            let mut idx = Vec::with_capacity(signals.len());
+            for s in signals {
+                let j = self
+                    .columns
+                    .iter()
+                    .position(|c| c == s)
+                    .ok_or_else(|| SourceError::UnknownSignal(s.clone()))?;
+                idx.push(j);
+            }
+            self.index_cache = Some((signals.to_vec(), idx));
         }
+        let idx: &[usize] = self.index_cache.as_ref().map_or(&[], |(_, i)| i);
         let i = self.next;
         let row = self.rows.get(i).ok_or(SourceError::EndOfData)?;
         let values = signals
             .iter()
-            .zip(&idx)
+            .zip(idx)
             .map(|(s, &j)| (s.clone(), row[j]))
             .collect();
         let t = self.times[i];
@@ -332,5 +333,14 @@ impl ReadOnlySource for ReplaySource {
         } else {
             ConnectionStatus::Connected
         }
+    }
+
+    fn time_range(&self) -> Option<(Seconds, Seconds)> {
+        Some((*self.times.first()?, *self.times.last()?))
+    }
+
+    fn seek(&mut self, t: Seconds) -> Result<(), SourceError> {
+        self.next = self.times.partition_point(|x| x.get() < t.get());
+        Ok(())
     }
 }

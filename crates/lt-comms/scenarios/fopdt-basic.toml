@@ -1,0 +1,16 @@
+# The M0 scenario, re-expressed in TOML: a flow-like FOPDT loop under PPID
+# control (Kc = 0.8, Ti = 8 s), with setpoint steps at 10 s and 60 s.
+title = "FOPDT basic"
+description = "One FOPDT loop (K 1.2 %/%, tau 8 s, theta 2 s) under PPID control with two setpoint steps. Used by the CLI and tests."
+period_s = 0.25
+seed = 1
+
+[[loops]]
+id = "SIM_FIC100"
+instruction = "ppid"
+pv_span = [0.0, 250.0]
+process = { kind = "fopdt", k = 1.2, tau_s = 8.0, theta_s = 2.0 }
+gains = { form = "dependent", kc = 0.8, ti_min = 0.13333333333333333 }
+initial = { sp = 100.0, cv = 40.0 }
+events = [{ at_s = 10.0, sp = 125.0 }, { at_s = 60.0, sp = 110.0 }]
+measurement = { noise_sd_pct = 0.2 }

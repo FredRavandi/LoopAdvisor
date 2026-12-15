@@ -8,7 +8,13 @@ LoopAdvisor reads loop data, trends it, diagnoses loop problems, identifies a pr
 
 ## Status
 
-Early development. Milestone M0 (scaffold, unit types, simulated and replay data sources, read-only guards) is in place. The GUI and live controller communications do not exist yet.
+Early development. In place:
+
+- M0: scaffold, unit types, simulated and replay data sources, read-only guards.
+- M1: process models, Logix PID, PIDE and PPID emulation, model identification, tuning rules, robustness analysis and Logix gain conversion.
+- M2: the desktop application on simulations and recorded data, with Trend, Model and Tune screens.
+
+Live controller communications (M3), diagnostics and reports do not exist yet.
 
 ## Read-only guarantee
 
@@ -26,9 +32,13 @@ Requires Rust (the version is pinned in `rust-toolchain.toml`), `cargo-deny` and
 
 ```
 cargo xtask ci                                         # every check
+cargo run -p lt-gui --release                          # desktop application
+cargo run -p lt-gui --release -- --demo --tab tune     # identify and tune a simulated loop
 cargo run -p lt-cli -- stream --source sim --seconds 10
 cargo build --release -p lt-gui --target x86_64-pc-windows-msvc
 ```
+
+On virtual machines or remote desktops without a usable GPU, add `--software-render`. `cargo run -p lt-gui --release -- --help` lists every option.
 
 ## Layout
 

@@ -11,6 +11,7 @@
 pub mod pid;
 pub mod pide;
 pub mod ppid;
+pub mod snapshot;
 
 use crate::error::{SimError, require};
 use lt_core::units::{Minutes, PerMinute, PercentPerPercent};

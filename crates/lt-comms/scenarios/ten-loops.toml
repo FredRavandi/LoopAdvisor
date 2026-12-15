@@ -1,0 +1,127 @@
+# Ten loops at 250 ms: the M2 performance acceptance scenario (SPEC 19).
+# Each loop has a slow sine load so the trends keep moving for hours.
+title = "Ten loops (performance test)"
+description = "Ten mixed loops (PPID, PIDE, PID; FOPDT, SOPDT, IPDT) at 250 ms with setpoint steps and slow sine loads. Used by the --bench acceptance test."
+period_s = 0.25
+seed = 71
+
+[[loops]]
+id = "FIC701"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 4.0, theta_s = 0.5 }
+gains = { form = "independent", p = 0.89, i_per_min = 13.3 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 30.0, sp = 60.0 }, { at_s = 300.0, sp = 50.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 3.0, period_s = 180.0 }]
+measurement = { noise_sd_pct = 0.4, noise_tau_s = 0.3 }
+
+[[loops]]
+id = "FIC702"
+instruction = "pide"
+pv_span = [0.0, 40.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 0.8, tau_s = 6.0, theta_s = 1.0 }
+gains = { form = "dependent", kc = 1.07, ti_min = 0.1 }
+initial = { sp = 20.0, cv = 45.0 }
+events = [{ at_s = 60.0, sp = 24.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 2.0, period_s = 240.0 }]
+measurement = { noise_sd_pct = 0.3, noise_tau_s = 0.3 }
+
+[[loops]]
+id = "TIC703"
+instruction = "ppid"
+pv_span = [0.0, 300.0]
+pv_unit = "degC"
+process = { kind = "sopdt", k = 1.2, tau1_s = 60.0, tau2_s = 15.0, theta_s = 5.0 }
+gains = { form = "dependent", kc = 0.7, ti_min = 1.125 }
+initial = { sp = 180.0, cv = 40.0 }
+events = [{ at_s = 120.0, sp = 190.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 2.0, period_s = 900.0 }]
+measurement = { noise_sd_pct = 0.1, noise_tau_s = 1.0 }
+
+[[loops]]
+id = "LIC704"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "%"
+process = { kind = "ipdt", ki_per_s = 0.01, theta_s = 1.0 }
+gains = { form = "independent", p = 3.25, i_per_min = 1.61 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 90.0, sp = 55.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 3.0, period_s = 600.0 }]
+measurement = { noise_sd_pct = 0.3, noise_tau_s = 2.0 }
+
+[[loops]]
+id = "PIC705"
+instruction = "pid"
+action = "direct"
+pv_span = [0.0, 16.0]
+pv_unit = "bar"
+process = { kind = "fopdt", k = -0.7, tau_s = 3.0, theta_s = 0.4 }
+gains = { form = "independent", kp = 1.26, ki_per_s = 0.42 }
+initial = { sp = 8.0, cv = 40.0 }
+events = [{ at_s = 45.0, sp = 9.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 4.0, period_s = 120.0 }]
+measurement = { noise_sd_pct = 1.0, noise_tau_s = 0.2 }
+
+[[loops]]
+id = "FIC706"
+instruction = "pide"
+pv_span = [0.0, 250.0]
+pv_unit = "kg/h"
+process = { kind = "fopdt", k = 1.3, tau_s = 2.0, theta_s = 0.5 }
+gains = { form = "independent", p = 0.615, i_per_min = 18.5 }
+initial = { sp = 125.0, cv = 50.0 }
+events = [{ at_s = 75.0, sp = 140.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 2.5, period_s = 150.0 }]
+measurement = { noise_sd_pct = 0.5, noise_tau_s = 0.2 }
+
+[[loops]]
+id = "TIC707"
+instruction = "pid"
+pv_span = [0.0, 150.0]
+pv_unit = "degC"
+process = { kind = "fopdt", k = 0.6, tau_s = 90.0, theta_s = 8.0 }
+gains = { form = "dependent", kc = 1.53, ti_min = 1.5 }
+initial = { sp = 80.0, cv = 50.0 }
+events = [{ at_s = 200.0, sp = 85.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 2.0, period_s = 1200.0 }]
+measurement = { noise_sd_pct = 0.1, noise_tau_s = 1.0 }
+
+[[loops]]
+id = "LIC708"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "%"
+process = { kind = "ipdt_lag", ki_per_s = 0.02, tau_s = 3.0, theta_s = 1.0 }
+gains = { form = "independent", p = 2.17, i_per_min = 1.55 }
+initial = { sp = 40.0, cv = 50.0 }
+events = [{ at_s = 150.0, sp = 45.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 3.0, period_s = 450.0 }]
+measurement = { noise_sd_pct = 0.4, noise_tau_s = 1.5 }
+
+[[loops]]
+id = "PIC709"
+instruction = "ppid"
+pv_span = [0.0, 6.0]
+pv_unit = "bar"
+process = { kind = "fopdt", k = 0.5, tau_s = 1.5, theta_s = 0.25 }
+gains = { form = "independent", p = 1.71, i_per_min = 68.6 }
+initial = { sp = 3.0, cv = 50.0 }
+events = [{ at_s = 50.0, sp = 3.3 }]
+disturbances = [{ kind = "sine", amplitude_pct = 3.0, period_s = 100.0 }]
+measurement = { noise_sd_pct = 0.6, noise_tau_s = 0.1 }
+
+[[loops]]
+id = "AIC710"
+instruction = "pide"
+pv_span = [0.0, 20.0]
+pv_unit = "ppm"
+process = { kind = "fopdt", k = 0.9, tau_s = 30.0, theta_s = 20.0 }
+gains = { form = "dependent", kc = 0.67, ti_min = 0.5 }
+initial = { sp = 10.0, cv = 50.0 }
+events = [{ at_s = 240.0, sp = 11.0 }]
+disturbances = [{ kind = "sine", amplitude_pct = 2.0, period_s = 1800.0 }]
+measurement = { noise_sd_pct = 0.2, noise_tau_s = 2.0 }

@@ -1,0 +1,23 @@
+title = "Slow temperature loop"
+description = "Heat exchanger outlet temperature (SOPDT, tau 180 s + 40 s, theta 20 s) under PIDE. Manual bump test from 300 s to 2700 s, then a setpoint step and a load step."
+period_s = 1.0
+seed = 21
+
+[[loops]]
+id = "TIC201"
+description = "Exchanger outlet temperature"
+instruction = "pide"
+pv_span = [0.0, 200.0]
+pv_unit = "degC"
+process = { kind = "sopdt", k = 0.8, tau1_s = 180.0, tau2_s = 40.0, theta_s = 20.0 }
+gains = { form = "dependent", kc = 1.2, ti_min = 4.0, td_min = 0.0 }
+initial = { sp = 120.0, cv = 35.0 }
+events = [
+  { at_s = 300.0, mode = "manual" },
+  { at_s = 310.0, cv = 45.0 },
+  { at_s = 1500.0, cv = 35.0 },
+  { at_s = 2700.0, mode = "auto" },
+  { at_s = 3000.0, sp = 130.0 },
+]
+disturbances = [{ kind = "step", at_s = 4200.0, size_pct = -4.0 }]
+measurement = { noise_sd_pct = 0.1, noise_tau_s = 2.0 }
