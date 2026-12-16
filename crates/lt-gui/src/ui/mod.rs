@@ -14,7 +14,7 @@ use egui::{Color32, RichText};
 use lt_core::config::{ConnectionStatus, LoopKind, LoopMode, SignalKind};
 use lt_core::units::Seconds;
 
-pub use connect::ConnectForm;
+pub use connect::{ConnectForm, from_args as connect_from_args};
 
 /// The disclaimer every screen with a recommendation shows (CLAUDE.md §1.3).
 pub const DISCLAIMER: &str = "Advisory only. Verify and apply under site MOC.";

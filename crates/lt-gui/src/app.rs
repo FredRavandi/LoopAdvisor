@@ -566,6 +566,8 @@ impl App {
             app.open(SourceSpec::Scenario(s.clone()));
         } else if let Some(p) = &args.replay {
             app.open(SourceSpec::Session(p.clone()));
+        } else if args.connect.is_some() {
+            crate::ui::connect_from_args(&mut app, args);
         } else {
             app.dialogs.source = true;
         }

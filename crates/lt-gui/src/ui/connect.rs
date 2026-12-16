@@ -44,6 +44,8 @@ pub struct ConnectForm {
     pub poll_ms: f64,
     /// Request cap, per second.
     pub rate: f64,
+    /// Read several tags per request (Multiple Service Packet).
+    pub packing: bool,
     /// How the loops are chosen.
     pub by: LoopsBy,
     /// Typed tag names, one per line, optionally `kind tag`.
@@ -74,6 +76,7 @@ impl ConnectForm {
             },
             poll_ms: r.poll_ms,
             rate: r.max_requests_per_s,
+            packing: r.packing,
             by: LoopsBy::Discover,
             tags: String::new(),
             tag_kind: LoopKind::Ppid,
@@ -94,6 +97,7 @@ impl ConnectForm {
             },
             poll_ms: self.poll_ms,
             max_requests_per_s: self.rate,
+            packing: self.packing,
         }
     }
 
@@ -103,6 +107,7 @@ impl ConnectForm {
         let mut s = ConnectSpec::new(&self.address, path, self.family, loops);
         s.poll_period = Seconds::new(self.poll_ms / 1000.0);
         s.max_requests_per_s = self.rate;
+        s.packing = self.packing;
         s.validate().map_err(|e| e.to_string())?;
         Ok(s)
     }
@@ -180,6 +185,48 @@ pub fn parse_tags(text: &str, default: LoopKind) -> Result<Vec<(LoopKind, String
         }
     }
     Ok(out)
+}
+
+/// Handles `--connect`: with loops (`--tags` or `--map`) the live source is
+/// opened at once; without, the Connect dialog opens filled in. The same
+/// checks as the dialog apply.
+pub fn from_args(app: &mut App, args: &crate::args::Args) {
+    let Some(address) = &args.connect else {
+        return;
+    };
+    let mut f = ConnectForm::new(None);
+    f.address = address.clone();
+    if let Some(p) = &args.cip_path {
+        f.path = p.clone();
+    }
+    f.packing = !args.no_packing;
+    if let Some(t) = &args.tags {
+        f.by = LoopsBy::Tags;
+        f.tags = t
+            .split(',')
+            .map(|i| i.replacen(':', " ", 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+    } else if let Some(m) = &args.map {
+        f.by = LoopsBy::MapFile;
+        f.map_path = m.display().to_string();
+    } else {
+        app.dialogs.connect = Some(f);
+        return;
+    }
+    let built = f
+        .selection()
+        .and_then(|(sel, map)| f.spec(sel).map(|s| (s, map)));
+    match built {
+        Ok((spec, map_path)) => app.open(SourceSpec::Controller(LiveSpec {
+            connect: Arc::new(spec),
+            map_path,
+        })),
+        Err(e) => {
+            f.error = Some(e);
+            app.dialogs.connect = Some(f);
+        }
+    }
 }
 
 /// Draws the dialog.
@@ -275,6 +322,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             .speed(0.5),
                     )
                     .on_hover_text("At most 20 requests per second per controller.");
+                    ui.end_row();
+                    ui.label("Pack reads");
+                    ui.checkbox(&mut f.packing, "several tags per request")
+                        .on_hover_text(
+                            "Reads several tags in one Multiple Service Packet, which \
+                             cuts the request count. Turn off only if the controller or \
+                             emulator rejects packed reads.",
+                        );
                     ui.end_row();
                 });
             ui.separator();

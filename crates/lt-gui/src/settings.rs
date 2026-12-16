@@ -54,6 +54,8 @@ pub struct RecentController {
     pub poll_ms: f64,
     /// Request-rate cap, requests per second.
     pub max_requests_per_s: f64,
+    /// Read several tags per request (Multiple Service Packet).
+    pub packing: bool,
 }
 
 impl Default for RecentController {
@@ -64,6 +66,7 @@ impl Default for RecentController {
             family: "ControlLogix".into(),
             poll_ms: 250.0,
             max_requests_per_s: 20.0,
+            packing: true,
         }
     }
 }

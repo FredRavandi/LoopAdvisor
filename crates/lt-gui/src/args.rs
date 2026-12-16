@@ -28,6 +28,16 @@ pub struct Args {
     pub replay: Option<PathBuf>,
     /// Run the demo: open a scenario, fast-forward, identify and tune.
     pub demo: bool,
+    /// Controller address for a live connection (`IP[:PORT]`).
+    pub connect: Option<String>,
+    /// CIP path for `--connect`, for example `1,0`.
+    pub cip_path: Option<String>,
+    /// Loops for `--connect`: `KIND:TAG,...`.
+    pub tags: Option<String>,
+    /// Tag-map file for `--connect`.
+    pub map: Option<PathBuf>,
+    /// Turn off Multiple Service Packet packing for `--connect`.
+    pub no_packing: bool,
     /// Start on this tab.
     pub tab: StartTab,
     /// Save a screenshot (BMP) and exit.
@@ -50,6 +60,12 @@ Usage: loopadvisor [options]
   --scenario NAME        open a built-in simulation scenario
   --replay PATH          open a recorded session CSV
   --demo                 open a scenario, fast-forward, identify and tune
+  --connect IP[:PORT]    connect to a controller (read-only); without --tags
+                         or --map, open the Connect dialog filled in
+  --cip-path PATH        CIP path for --connect (default 1,0)
+  --tags KIND:TAG,...    loops for --connect (KIND is PID, PIDE, PPID, P_PIDE)
+  --map FILE.toml        tag-map file for --connect
+  --no-packing           one tag per request for --connect
   --tab trend|model|tune start on this tab
   --software-render      draw with the CPU adapter (WARP) instead of the GPU
   --bench SECONDS        run the frame-time benchmark, write the result, exit
@@ -75,6 +91,11 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--demo" => out.demo = true,
             "--scenario" => out.scenario = Some(value("--scenario")?),
             "--replay" => out.replay = Some(PathBuf::from(value("--replay")?)),
+            "--connect" => out.connect = Some(value("--connect")?),
+            "--cip-path" => out.cip_path = Some(value("--cip-path")?),
+            "--tags" => out.tags = Some(value("--tags")?),
+            "--map" => out.map = Some(PathBuf::from(value("--map")?)),
+            "--no-packing" => out.no_packing = true,
             "--screenshot" => out.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--bench" => {
                 let v = value("--bench")?;
@@ -110,6 +131,17 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     if out.scenario.is_some() && out.replay.is_some() {
         return Err("give --scenario or --replay, not both".into());
     }
+    if out.connect.is_some() && (out.scenario.is_some() || out.replay.is_some() || out.demo) {
+        return Err("--connect cannot be combined with --scenario, --replay or --demo".into());
+    }
+    if out.connect.is_none()
+        && (out.cip_path.is_some() || out.tags.is_some() || out.map.is_some() || out.no_packing)
+    {
+        return Err("--cip-path, --tags, --map and --no-packing need --connect".into());
+    }
+    if out.tags.is_some() && out.map.is_some() {
+        return Err("give --tags or --map, not both".into());
+    }
     Ok(out)
 }
 
@@ -119,6 +151,17 @@ mod tests {
 
     fn p(s: &str) -> Result<Args, String> {
         parse(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn parses_connect_options() {
+        let a = p("--connect 10.1.2.3 --cip-path 1,2 --tags PPID:LIC300,PIDE:FIC101").unwrap();
+        assert_eq!(a.connect.as_deref(), Some("10.1.2.3"));
+        assert_eq!(a.cip_path.as_deref(), Some("1,2"));
+        assert_eq!(a.tags.as_deref(), Some("PPID:LIC300,PIDE:FIC101"));
+        assert!(p("--tags PID:X").is_err());
+        assert!(p("--connect 10.1.2.3 --demo").is_err());
+        assert!(p("--connect 10.1.2.3 --tags PID:X --map m.toml").is_err());
     }
 
     #[test]
