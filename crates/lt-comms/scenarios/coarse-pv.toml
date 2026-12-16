@@ -1,0 +1,17 @@
+# Diagnostics: a PV that reaches the app as a coarse scaled integer.
+title = "Coarse PV"
+description = "The clean flow loop with the PV read in steps of 1 % of span, so the PV is constant for minutes at a time. The data-quality check should flag the quantisation, and should not call the constant stretches a frozen transmitter."
+period_s = 0.5
+seed = 107
+
+[[loops]]
+id = "FIC230"
+description = "Flow read as a scaled integer"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 1.2, i_per_min = 7.2, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 600.0, sp = 55.0 }, { at_s = 2400.0, sp = 50.0 }]
+measurement = { noise_sd_pct = 0.15, noise_tau_s = 0.5, quantum_pct = 1.0 }

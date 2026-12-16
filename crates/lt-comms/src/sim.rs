@@ -15,14 +15,19 @@
 //! CV[n]  = instruction(SP, PV[n])             or the manual output
 //! ```
 //!
-//! then every process advances one period with u = CV[n] + load(t), or with
-//! u = y[n] of the loop named by `input_from` plus load(t).
+//! then every process advances one period with u = valve(CV[n]) plus load(t)
+//! and the couplings, or with u = y[n] of the loop named by `input_from`
+//! plus load(t). `valve` is the identity unless the loop has a stiction model
+//! ([`lt_sim::valve`]); a coupling adds gain × (y_j[n] − y_j[0]) of another
+//! loop through a first-order lag. While a loop's `freeze` window is open
+//! its PV is held at the last value. Samples that fall in a scenario
+//! `dropouts` window are skipped, which leaves a gap in the time stamps.
 
 use crate::scenario::{SimEvent, SimScenario};
 use crate::source::{ReadOnlySource, SourceError};
 use lt_core::config::{
-    ConnectionStatus, ControllerIdentity, EquationForm, LoopConfig, LoopId, LoopMode, LoopSummary,
-    Provenance, Sample, SignalId, SignalKind,
+    ConnectionStatus, ControllerIdentity, EquationForm, LoopConfig, LoopId, LoopLink, LoopMode,
+    LoopSummary, Provenance, Sample, SignalId, SignalKind,
 };
 use lt_core::units::{Eu, Percent, Seconds};
 use lt_sim::controller::Controller;
@@ -30,6 +35,7 @@ use lt_sim::disturbance::total;
 use lt_sim::logix::snapshot::emulator;
 use lt_sim::measurement::Measurement;
 use lt_sim::process::DiscreteProcess;
+use lt_sim::valve::Valve;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Name of the extra signal that carries the load disturbance (% of CV span).
@@ -46,6 +52,10 @@ struct SimLoop {
     cv: f64,
     pv_eu: f64,
     load: f64,
+    valve: Option<Valve>,
+    /// Lag state of each coupling.
+    coupling: Vec<f64>,
+    y0: f64,
 }
 
 /// The last requested signal list and, for each signal, (loop index, kind).
@@ -105,7 +115,14 @@ impl SimSource {
             let mut mcfg = spec.measurement;
             mcfg.seed = scenario.seed.wrapping_add(i as u64);
             let measurement = Measurement::new(mcfg, dt).map_err(|e| invalid(&spec.id, e))?;
+            let valve = match spec.valve {
+                Some(v) => Some(Valve::new(v, spec.cv0.get()).map_err(|e| invalid(&spec.id, e))?),
+                None => None,
+            };
             loops.push(SimLoop {
+                valve,
+                coupling: vec![0.0; spec.couplings.len()],
+                y0,
                 process,
                 controller,
                 measurement,
@@ -187,6 +204,11 @@ impl SimSource {
                 source: format!("simulation scenario '{}'", self.scenario.name),
             },
             controller: Some(spec.controller),
+            links: spec
+                .sp_from
+                .map(|j| vec![LoopLink::cascade_outer(self.scenario.loops[j].id.clone())])
+                .unwrap_or_default(),
+            task_period: None,
         }
     }
 
@@ -252,7 +274,13 @@ impl SimSource {
             let l = &mut self.loops[i];
             l.sp = sp;
             let y = l.process.output();
-            let pv_pct = l.measurement.measure(y);
+            let measured = l.measurement.measure(y);
+            let frozen = spec.freezes.iter().any(|w| w.contains(t));
+            let pv_pct = if frozen {
+                spec.pv_span.to_percent(Eu::new(l.pv_eu)).get()
+            } else {
+                measured
+            };
             let sp_pct = spec.pv_span.to_percent(sp).get();
             l.cv = if l.manual {
                 let cv = l
@@ -268,12 +296,27 @@ impl SimSource {
         }
         // Process inputs use this period's outputs before any process moves.
         let outputs: Vec<f64> = self.loops.iter().map(|l| l.process.output()).collect();
+        let starts: Vec<f64> = self.loops.iter().map(|l| l.y0).collect();
+        let dt = self.scenario.dt.get();
         for (i, l) in self.loops.iter_mut().enumerate() {
-            let base = match self.scenario.loops[i].input_from {
+            let spec = &self.scenario.loops[i];
+            let base = match spec.input_from {
                 Some(j) => outputs[j],
-                None => l.cv,
+                None => match l.valve.as_mut() {
+                    Some(v) => v.step(l.cv),
+                    None => l.cv,
+                },
             };
-            l.process.step(base + l.load);
+            let mut coupled = 0.0;
+            for (c, state) in spec.couplings.iter().zip(l.coupling.iter_mut()) {
+                let target = c.gain * (outputs[c.from] - starts[c.from]);
+                let tau = c.lag.get();
+                // Exact discretisation of a first-order lag.
+                let a = if tau > 0.0 { (-dt / tau).exp() } else { 0.0 };
+                *state = a * *state + (1.0 - a) * target;
+                coupled += *state;
+            }
+            l.process.step(base + l.load + coupled);
         }
     }
 
@@ -329,8 +372,18 @@ impl ReadOnlySource for SimSource {
             let idx = self.resolve(signals)?;
             self.index_cache = Some((signals.to_vec(), idx));
         }
-        let t = self.scenario.dt * self.n as f64;
+        let mut t = self.scenario.dt * self.n as f64;
         self.step(t);
+        // Inside a dropout window the simulation runs on but no sample is
+        // returned.
+        while self.scenario.dropouts.iter().any(|w| w.contains(t)) {
+            self.n += 1;
+            if self.max_samples.is_some_and(|max| self.n >= max) {
+                return Err(SourceError::EndOfData);
+            }
+            t = self.scenario.dt * self.n as f64;
+            self.step(t);
+        }
         let mut values = Vec::with_capacity(signals.len());
         if let Some((_, idx)) = &self.index_cache {
             for (s, (i, kind)) in signals.iter().zip(idx) {

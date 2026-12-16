@@ -1,0 +1,20 @@
+# Diagnostics: configuration faults. No integral action, and the derivative
+# acts on the error (derivative setpoint weight 1), so setpoint steps kick the
+# CV.
+title = "Configuration faults"
+description = "The clean flow process under PPID with no integral action and the derivative on the error (Cfg_DSPWeight = 1). Setpoint steps at 600 s and 1800 s kick the CV and leave an offset."
+period_s = 0.5
+seed = 109
+
+[[loops]]
+id = "FIC190"
+description = "Flow with a configuration problem"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 1.2, i_per_min = 0.0, d_min = 0.02 }
+options = { d_sp_weight = 1.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 600.0, sp = 55.0 }, { at_s = 1800.0, sp = 50.0 }]
+measurement = { noise_sd_pct = 0.1, noise_tau_s = 0.5 }

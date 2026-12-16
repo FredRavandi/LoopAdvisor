@@ -1,7 +1,7 @@
 # Flow loop. SPEC 6.5 asks for a flow loop with valve stiction; the stiction
-# model arrives in M4 (DECISIONS D-012), so this loop has none yet.
+# model is in the separate sticky-valve scenario (M4), so this loop has none.
 title = "Flow loop"
-description = "Fast flow loop (FOPDT, tau 3 s, theta 0.75 s) under PPID with sluggish gains. A manual bump test runs from 90 s to 200 s; a load step hits at 300 s. Stiction is added in M4."
+description = "Fast flow loop (FOPDT, tau 3 s, theta 0.75 s) under PPID with sluggish gains. A manual bump test runs from 90 s to 200 s; a load step hits at 300 s. See sticky-valve for the same kind of loop with stiction."
 period_s = 0.25
 seed = 11
 

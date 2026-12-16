@@ -76,6 +76,8 @@ fn reads_simple_historian_import() {
             source: "entered by user".into(),
         },
         controller: None,
+        links: Vec::new(),
+        task_period: None,
     };
     let mut src = ReplaySource::open_simple(testdata("historian_simple.csv"), cfg).unwrap();
     let want = [sig("LIC200", SignalKind::Cv)];

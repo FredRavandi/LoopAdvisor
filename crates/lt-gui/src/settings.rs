@@ -97,6 +97,10 @@ pub struct Settings {
     pub recent_controllers: Vec<RecentController>,
     /// AOI type names that discovery treats as P_PIDE.
     pub p_pide_types: Vec<String>,
+    /// Re-run the Health diagnostics every 60 s on a live source.
+    pub health_auto_refresh: bool,
+    /// Diagnostic thresholds (`[diagnostics]`).
+    pub diagnostics: lt_diag::DiagThresholds,
 }
 
 impl Default for Settings {
@@ -113,6 +117,8 @@ impl Default for Settings {
             envelope: EnvelopeSettings::default(),
             recent_controllers: Vec::new(),
             p_pide_types: vec!["P_PIDE".into()],
+            health_auto_refresh: true,
+            diagnostics: lt_diag::DiagThresholds::default(),
         }
     }
 }
@@ -141,6 +147,7 @@ impl Settings {
         }
         self.recent.truncate(10);
         self.recent_controllers.truncate(10);
+        self.diagnostics = self.diagnostics.sanitised();
         self
     }
 
@@ -226,6 +233,20 @@ mod tests {
         assert_eq!(p.buffer_hours, 8.0);
         assert!(p.dark);
         assert!(parse("dark = 3").is_err());
+        // Diagnostic thresholds: partial tables take defaults for the rest,
+        // and negative values are replaced.
+        let p = parse("[diagnostics]\nosc_warn_pct = 1.0\nngi = -1.0\n").unwrap();
+        assert_eq!(p.diagnostics.osc_warn_pct, 1.0);
+        assert_eq!(p.diagnostics.ngi, lt_diag::DiagThresholds::default().ngi);
+        assert_eq!(
+            p.diagnostics.horch_odd,
+            lt_diag::DiagThresholds::default().horch_odd
+        );
+        assert!(
+            to_text(&Settings::default())
+                .unwrap()
+                .contains("[diagnostics]")
+        );
     }
 
     #[test]

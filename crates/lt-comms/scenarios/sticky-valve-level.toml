@@ -1,0 +1,18 @@
+# Diagnostics: valve stiction on an integrating (level) loop.
+title = "Sticky valve (level)"
+description = "Tank level (integrator, theta 2 s) under PPID with PI gains; the inlet valve sticks (S = 3 %, J = 2.5 %). Stiction with an integrating process and PI control gives a limit cycle."
+period_s = 0.5
+seed = 103
+
+[[loops]]
+id = "LIC130"
+description = "Tank level with a sticking valve"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "%"
+process = { kind = "ipdt", ki_per_s = 0.05, theta_s = 2.0 }
+gains = { form = "independent", p = 1.5, i_per_min = 6.0, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 300.0, sp = 55.0 }]
+valve = { stiction_pct = 3.0, slip_jump_pct = 2.5 }
+measurement = { noise_sd_pct = 0.1, noise_tau_s = 1.0 }

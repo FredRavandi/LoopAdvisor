@@ -27,8 +27,13 @@
 //! limits and instruction options), `sp_from` (cascade: this loop's SP is the
 //! named loop's CV mapped onto this loop's PV span; the named loop must come
 //! earlier in the file), `input_from` (the process input is the named loop's
-//! process output in %, instead of this loop's CV), `events`, `disturbances`
-//! and `measurement`.
+//! process output in %, instead of this loop's CV), `events`, `disturbances`,
+//! `measurement`, `valve` (stiction: `{ stiction_pct = 4.0, slip_jump_pct =
+//! 2.0 }`) and `freeze` (PV held, for example `[{ at_s = 100.0, duration_s =
+//! 60.0 }]`). A disturbance of `kind = "loop"` adds another loop's process
+//! output (deviation from its start, %) times `gain` through a first-order
+//! lag `lag_s`, for interaction studies. At scenario level, `dropouts` lists
+//! periods in which no samples are returned (gaps in the data).
 
 use crate::source::SourceError;
 use lt_core::config::{ControlAction, ControllerSnapshot, InstructionGains, LoopId, LoopKind};
@@ -40,6 +45,7 @@ use lt_core::units::{
 use lt_sim::disturbance::Disturbance;
 use lt_sim::measurement::MeasurementConfig;
 use lt_sim::process::ProcessModel;
+use lt_sim::valve::ValveConfig;
 use serde::Deserialize;
 
 /// A scheduled change in a simulated loop.
@@ -117,6 +123,39 @@ pub struct SimLoopSpec {
     pub disturbances: Vec<Disturbance>,
     /// Measurement model (noise, lag, quantisation), % of PV span.
     pub measurement: MeasurementConfig,
+    /// Valve with stiction between the CV and the process, if any.
+    pub valve: Option<ValveConfig>,
+    /// Disturbances from other loops' process outputs.
+    pub couplings: Vec<Coupling>,
+    /// Periods in which the measured PV is held (flatline).
+    pub freezes: Vec<Window>,
+}
+
+/// A time window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Window {
+    /// Start.
+    pub at: Seconds,
+    /// Length.
+    pub duration: Seconds,
+}
+
+impl Window {
+    /// Whether `t` falls in the window.
+    pub fn contains(&self, t: Seconds) -> bool {
+        t.get() >= self.at.get() && t.get() < self.at.get() + self.duration.get()
+    }
+}
+
+/// Another loop's process output as a load on this loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coupling {
+    /// Index of the source loop.
+    pub from: usize,
+    /// Gain, % of this loop's CV span per % of the source's PV span.
+    pub gain: f64,
+    /// First-order lag.
+    pub lag: Seconds,
 }
 
 /// A validated simulation scenario.
@@ -134,6 +173,8 @@ pub struct SimScenario {
     pub seed: u64,
     /// The loops, in evaluation order.
     pub loops: Vec<SimLoopSpec>,
+    /// Periods with no samples (gaps).
+    pub dropouts: Vec<Window>,
 }
 
 /// The built-in scenarios: (name, TOML text).
@@ -155,6 +196,47 @@ const BUILT_IN: &[(&str, &str)] = &[
     ),
     ("ten-loops", include_str!("../scenarios/ten-loops.toml")),
     ("fopdt-basic", include_str!("../scenarios/fopdt-basic.toml")),
+    // Diagnostics scenarios (M4): one fault each, plus a clean reference.
+    ("clean-flow", include_str!("../scenarios/clean-flow.toml")),
+    (
+        "sticky-valve",
+        include_str!("../scenarios/sticky-valve.toml"),
+    ),
+    (
+        "sticky-valve-level",
+        include_str!("../scenarios/sticky-valve-level.toml"),
+    ),
+    (
+        "aggressive-tuning",
+        include_str!("../scenarios/aggressive-tuning.toml"),
+    ),
+    ("saturated", include_str!("../scenarios/saturated.toml")),
+    ("bad-data", include_str!("../scenarios/bad-data.toml")),
+    ("coarse-pv", include_str!("../scenarios/coarse-pv.toml")),
+    (
+        "manual-heavy",
+        include_str!("../scenarios/manual-heavy.toml"),
+    ),
+    (
+        "noisy-derivative",
+        include_str!("../scenarios/noisy-derivative.toml"),
+    ),
+    (
+        "config-faults",
+        include_str!("../scenarios/config-faults.toml"),
+    ),
+    (
+        "interacting-loops",
+        include_str!("../scenarios/interacting-loops.toml"),
+    ),
+    (
+        "cascade-slow-inner",
+        include_str!("../scenarios/cascade-slow-inner.toml"),
+    ),
+    (
+        "external-manual",
+        include_str!("../scenarios/external-manual.toml"),
+    ),
 ];
 
 impl SimScenario {
@@ -208,7 +290,33 @@ struct ScenarioFile {
     period_s: f64,
     #[serde(default)]
     seed: u64,
+    #[serde(default)]
+    dropouts: Vec<WindowFile>,
     loops: Vec<LoopFile>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowFile {
+    at_s: f64,
+    duration_s: f64,
+}
+
+impl WindowFile {
+    fn validate(self, what: &str) -> Result<Window, String> {
+        Ok(Window {
+            at: Seconds::new(non_negative(self.at_s, &format!("{what}.at_s"))?),
+            duration: Seconds::new(positive(self.duration_s, &format!("{what}.duration_s"))?),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValveFile {
+    stiction_pct: f64,
+    #[serde(default)]
+    slip_jump_pct: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +350,10 @@ struct LoopFile {
     disturbances: Vec<DisturbanceFile>,
     #[serde(default)]
     measurement: MeasurementFile,
+    #[serde(default)]
+    valve: Option<ValveFile>,
+    #[serde(default)]
+    freeze: Vec<WindowFile>,
 }
 
 fn percent_span() -> [f64; 2] {
@@ -420,6 +532,12 @@ enum DisturbanceFile {
         amplitude_pct: f64,
         period_s: f64,
     },
+    Loop {
+        from: String,
+        gain: f64,
+        #[serde(default)]
+        lag_s: f64,
+    },
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -491,7 +609,12 @@ impl ScenarioFile {
                 .map_err(|e| format!("loop '{id}': {e}"))?;
             loops.push(spec);
         }
+        let mut dropouts = Vec::new();
+        for (k, w) in self.dropouts.iter().enumerate() {
+            dropouts.push(w.validate(&format!("dropouts[{k}]"))?);
+        }
         Ok(SimScenario {
+            dropouts,
             name: self.name.unwrap_or_else(|| name.to_string()),
             title: self.title.unwrap_or_else(|| name.to_string()),
             description: self.description,
@@ -641,7 +764,20 @@ impl LoopFile {
         }
         events.sort_by(|a, b| a.at().get().total_cmp(&b.at().get()));
         let mut disturbances = Vec::new();
+        let mut couplings = Vec::new();
         for (k, d) in self.disturbances.iter().enumerate() {
+            if let DisturbanceFile::Loop { from, gain, lag_s } = d {
+                let j = find(from, &format!("disturbances[{k}].from"))?;
+                if j == index {
+                    return Err(format!("disturbances[{k}]: a loop cannot disturb itself"));
+                }
+                couplings.push(Coupling {
+                    from: j,
+                    gain: finite(*gain, &format!("disturbances[{k}].gain"))?,
+                    lag: Seconds::new(non_negative(*lag_s, &format!("disturbances[{k}].lag_s"))?),
+                });
+                continue;
+            }
             disturbances.push(match *d {
                 DisturbanceFile::Step { at_s, size_pct } => Disturbance::Step {
                     at: Seconds::new(non_negative(at_s, &format!("disturbances[{k}].at_s"))?),
@@ -668,6 +804,7 @@ impl LoopFile {
                     amplitude: Percent::new(finite(amplitude_pct, "amplitude_pct")?),
                     period: Seconds::new(positive(period_s, "period_s")?),
                 },
+                DisturbanceFile::Loop { .. } => continue,
             });
         }
         let m = &self.measurement;
@@ -679,7 +816,28 @@ impl LoopFile {
             seed: 0,
         };
         let _ = dt;
+        let valve = match self.valve {
+            Some(v) => {
+                let cfg = ValveConfig {
+                    stiction: Percent::new(v.stiction_pct),
+                    slip_jump: Percent::new(v.slip_jump_pct),
+                };
+                cfg.validate().map_err(|e| format!("valve: {e}"))?;
+                if input_from.is_some() {
+                    return Err("valve cannot be combined with input_from".into());
+                }
+                Some(cfg)
+            }
+            None => None,
+        };
+        let mut freezes = Vec::new();
+        for (k, w) in self.freeze.iter().enumerate() {
+            freezes.push(w.validate(&format!("freeze[{k}]"))?);
+        }
         Ok(SimLoopSpec {
+            valve,
+            couplings,
+            freezes,
             id: LoopId(self.id),
             description: self.description,
             instruction,

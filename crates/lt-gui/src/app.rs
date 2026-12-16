@@ -7,8 +7,8 @@
 //! and `ui/`).
 
 use crate::analysis::{
-    self, Analysis, AnalysisEvent, IdentJob, Method, ModelResult, Structure, TuneChoice, TuneJob,
-    TuneResult,
+    self, Analysis, AnalysisEvent, DiagJob, DiagLoop, HealthResult, IdentJob, Method, ModelResult,
+    Structure, TuneChoice, TuneJob, TuneResult,
 };
 use crate::args::{Args, StartTab};
 use crate::files::{self, Detected, FileReply, Pick};
@@ -38,7 +38,7 @@ pub const DRAIN_BUDGET: Duration = Duration::from_millis(4);
 /// Frames longer than this are logged.
 const SLOW_FRAME: Duration = Duration::from_millis(100);
 
-/// Tabs. Health, Test, Verify and Report arrive in later milestones.
+/// Tabs. Verify and Report arrive in M5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     /// Trends.
@@ -47,13 +47,13 @@ pub enum Tab {
     Model,
     /// Tuning.
     Tune,
-    /// Loop health (M4).
+    /// Loop health.
     Health,
-    /// Step tests (M5).
+    /// Guided step tests.
     Test,
     /// Verification (M5).
     Verify,
-    /// Reports (M6).
+    /// Reports (M5).
     Report,
 }
 
@@ -63,18 +63,14 @@ impl Tab {
         (Tab::Trend, "Trend", None),
         (Tab::Model, "Model", None),
         (Tab::Tune, "Tune", None),
-        (
-            Tab::Health,
-            "Health",
-            Some("Loop health diagnostics arrive in M4."),
-        ),
-        (Tab::Test, "Test", Some("Guided step tests arrive in M5.")),
+        (Tab::Health, "Health", None),
+        (Tab::Test, "Test", None),
         (
             Tab::Verify,
             "Verify",
             Some("Before/after verification arrives in M5."),
         ),
-        (Tab::Report, "Report", Some("Reports arrive in M6.")),
+        (Tab::Report, "Report", Some("Reports arrive in M5.")),
     ];
 }
 
@@ -215,6 +211,18 @@ pub struct LoopState {
     pub tune: Option<Box<TuneResult>>,
     /// Last tune error.
     pub tune_error: Option<String>,
+    /// Test tab: checklist ticks ([`lt_diag::step_test::CHECKLIST`]).
+    pub checklist: [bool; 5],
+    /// Test tab: kind chosen by hand; `None` follows the loop's mode.
+    pub test_kind: Option<lt_diag::step_test::TestKind>,
+    /// Test tab: safe range for the moved value, % of span.
+    pub safe: [f64; 2],
+    /// Test tab: source time at which the engineer armed start detection.
+    pub armed_at: Option<f64>,
+    /// Test tab: the detected step (source time, description).
+    pub step_at: Option<(f64, String)>,
+    /// Test tab: models kept from earlier tests, with a label.
+    pub tests: Vec<(String, ProcessModel)>,
 }
 
 impl LoopState {
@@ -243,7 +251,50 @@ impl LoopState {
             tune_pending: None,
             tune: None,
             tune_error: None,
+            checklist: [false; 5],
+            test_kind: None,
+            safe: cfg
+                .controller
+                .map_or([0.0, 100.0], |c| [c.cv_lo.get(), c.cv_hi.get()]),
+            armed_at: None,
+            step_at: None,
+            tests: Vec::new(),
         }
+    }
+}
+
+/// Longest stretch of the trend buffer given to the diagnostics, seconds.
+/// Four hours hold 100 periods of a 144 s oscillation, enough for the
+/// bicoherence test, and keep the copy out of the buffer small.
+pub const HEALTH_MAX_S: f64 = 4.0 * 3600.0;
+
+/// How often the diagnostics re-run on a live source.
+pub const HEALTH_REFRESH: Duration = Duration::from_secs(60);
+
+/// Health tab state.
+#[derive(Debug, Clone, Default)]
+pub struct HealthState {
+    /// Running job and when it started.
+    pub pending: Option<(u64, Instant)>,
+    /// Last result.
+    pub result: Option<Box<HealthResult>>,
+    /// Last error.
+    pub error: Option<String>,
+    /// When the last job was sent.
+    pub last_run: Option<Instant>,
+    /// Analyse the A–B selection instead of the whole buffer.
+    pub selection_only: bool,
+}
+
+impl HealthState {
+    /// The result for one loop, if it was analysed.
+    pub fn loop_health(&self, id: &LoopId) -> Option<&lt_diag::LoopHealth> {
+        self.result
+            .as_ref()?
+            .report
+            .loops
+            .iter()
+            .find(|l| &l.id == id)
     }
 }
 
@@ -478,6 +529,8 @@ pub struct App {
     pub trend: TrendView,
     /// Analysis state per loop.
     pub loops: HashMap<LoopId, LoopState>,
+    /// Loop-health diagnostics.
+    pub health: HealthState,
     /// Dialogs.
     pub dialogs: Dialogs,
     /// The last CIP proxy alarm. It outlives the source it closed.
@@ -517,6 +570,8 @@ impl App {
             StartTab::Trend => Tab::Trend,
             StartTab::Model => Tab::Model,
             StartTab::Tune => Tab::Tune,
+            StartTab::Health => Tab::Health,
+            StartTab::Test => Tab::Test,
         };
         let window = settings.trend_window_s;
         let mut app = Self {
@@ -530,6 +585,7 @@ impl App {
             tab: if args.demo { Tab::Trend } else { start_tab },
             trend: TrendView::new(window),
             loops: HashMap::new(),
+            health: HealthState::default(),
             dialogs: Dialogs::default(),
             alarm: None,
             markers: VecDeque::new(),
@@ -659,6 +715,7 @@ impl App {
         self.store = Store::default();
         self.markers.clear();
         self.loops.clear();
+        self.health = HealthState::default();
         self.selected = None;
         self.trend = TrendView::new(self.settings.trend_window_s);
     }
@@ -859,6 +916,53 @@ impl App {
         st.tune_pending = Some(id);
     }
 
+    /// Runs the diagnostics on every loop over the last [`HEALTH_MAX_S`] of
+    /// the buffer, or over the A–B selection if chosen. Models chosen on the
+    /// Model tab are passed in.
+    pub fn request_health(&mut self) {
+        let Some(info) = self.info().cloned() else {
+            return;
+        };
+        let Some((a, b)) = self.store.span() else {
+            self.health.error = Some("No data yet.".into());
+            return;
+        };
+        let (t0, t1) = match (self.health.selection_only, self.trend.selection()) {
+            (true, Some(sel)) => sel,
+            _ => ((b - HEALTH_MAX_S).max(a), b),
+        };
+        let mut t = Vec::new();
+        let mut loops = Vec::new();
+        for cfg in &info.loops {
+            let Some(w) = self.loop_window(cfg, t0, t1) else {
+                continue;
+            };
+            t = w.t;
+            loops.push(DiagLoop {
+                config: cfg.clone(),
+                sp: w.sp,
+                pv: w.pv,
+                cv: w.cv,
+                mode: w.mode,
+                model: self
+                    .loops
+                    .get(&cfg.id)
+                    .and_then(|s| s.model.as_ref())
+                    .map(|m| m.model),
+            });
+        }
+        let id = self.job_id();
+        self.analysis.diagnose(DiagJob {
+            id,
+            t,
+            loops,
+            thresholds: self.settings.diagnostics.clone(),
+        });
+        let now = Instant::now();
+        self.health.pending = Some((id, now));
+        self.health.last_run = Some(now);
+    }
+
     /// Exports the A–B selection (or the visible range) as a session CSV.
     pub fn export(&mut self) {
         let Some(info) = self.info().cloned() else {
@@ -931,7 +1035,28 @@ impl App {
         }
         self.keys(ctx);
         self.automate(ctx);
+        self.auto_health(ctx);
         self.logic_end = Some(Instant::now());
+    }
+
+    /// Re-runs the diagnostics every [`HEALTH_REFRESH`] on a live source,
+    /// once a first run exists.
+    fn auto_health(&mut self, ctx: &egui::Context) {
+        if !self.settings.health_auto_refresh
+            || self.kind() != Some(SourceKind::Live)
+            || self.health.pending.is_some()
+        {
+            return;
+        }
+        let Some(last) = self.health.last_run else {
+            return;
+        };
+        let since = last.elapsed();
+        if since >= HEALTH_REFRESH {
+            self.request_health();
+        } else {
+            ctx.request_repaint_after(HEALTH_REFRESH - since);
+        }
     }
 
     /// Records the frame time. Called by eframe after `ui`. A frame over
@@ -1116,6 +1241,23 @@ impl App {
                     self.demo = Some(DemoStep::WaitTune);
                 }
             }
+            AnalysisEvent::Health(r) => {
+                let (id, res) = match r {
+                    Ok(h) => (h.id, Ok(h)),
+                    Err((id, e)) => (id, Err(e)),
+                };
+                if self.health.pending.map(|(p, _)| p) != Some(id) {
+                    return;
+                }
+                self.health.pending = None;
+                match res {
+                    Ok(h) => {
+                        self.health.result = Some(h);
+                        self.health.error = None;
+                    }
+                    Err(e) => self.health.error = Some(e),
+                }
+            }
             AnalysisEvent::Tune(r) => {
                 let (id, res) = match r {
                     Ok(t) => (t.id, Ok(t)),
@@ -1193,6 +1335,8 @@ impl App {
             (Key::Num1, Tab::Trend),
             (Key::Num2, Tab::Model),
             (Key::Num3, Tab::Tune),
+            (Key::Num4, Tab::Health),
+            (Key::Num5, Tab::Test),
         ] {
             if pressed(Modifiers::NONE, k) {
                 self.tab = t;
@@ -1253,11 +1397,21 @@ impl App {
         }
     }
 
+    /// Simulated seconds the `--demo` fast-forwards: the stiction and
+    /// bicoherence checks need about two hours.
+    fn demo_seconds(&self) -> f64 {
+        if matches!(self.start_tab, Tab::Health | Tab::Test) {
+            7200.0
+        } else {
+            150.0
+        }
+    }
+
     fn demo_step(&mut self, step: DemoStep) {
         match step {
             DemoStep::WaitOpen => {
                 if self.info().is_some() {
-                    self.command(WorkerCmd::FastForward(Seconds::new(150.0)));
+                    self.command(WorkerCmd::FastForward(Seconds::new(self.demo_seconds())));
                     self.demo = Some(DemoStep::WaitData);
                 }
             }
@@ -1267,8 +1421,16 @@ impl App {
                     .as_ref()
                     .and_then(|a| a.play)
                     .is_some_and(|p| p.fast_forward_to.is_none());
-                let enough = self.store.span().is_some_and(|(a, b)| b - a >= 149.0);
-                if ff_done && enough {
+                let enough = self
+                    .store
+                    .span()
+                    .is_some_and(|(a, b)| b - a >= self.demo_seconds() - 1.0);
+                if ff_done && enough && matches!(self.start_tab, Tab::Health | Tab::Test) {
+                    // Diagnostics need hours of data; show them without a model.
+                    self.tab = self.start_tab;
+                    self.request_health();
+                    self.demo = Some(DemoStep::Done);
+                } else if ff_done && enough {
                     let (a, b) = self.store.span().unwrap_or((0.0, 150.0));
                     self.trend.cursor_a = Some(a + 5.0);
                     self.trend.cursor_b = Some(b);

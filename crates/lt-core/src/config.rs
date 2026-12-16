@@ -377,6 +377,57 @@ pub struct LoopConfig {
     /// written before M2 have none.
     #[serde(default)]
     pub controller: Option<ControllerSnapshot>,
+    /// Links to other loops (cascade, feedforward). Empty if none are known.
+    #[serde(default)]
+    pub links: Vec<LoopLink>,
+    /// Period of the task that runs the instruction, if the engineer gave it.
+    /// It is not read from the controller (the Task object is not on the CIP
+    /// allowlist).
+    #[serde(default)]
+    pub task_period: Option<Seconds>,
+}
+
+/// How this loop is linked to another loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    /// The other loop is this loop's cascade outer (primary) loop: its CV
+    /// sets this loop's setpoint.
+    CascadeOuter,
+    /// The other loop's PV (or a measured disturbance it reads) feeds
+    /// forward into this loop's CV.
+    FeedforwardFrom,
+}
+
+/// A link from this loop to another loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopLink {
+    /// Kind of link.
+    pub kind: LinkKind,
+    /// The other loop.
+    #[serde(rename = "loop")]
+    pub other: LoopId,
+}
+
+impl LoopLink {
+    /// This loop's setpoint comes from `outer`'s CV.
+    pub fn cascade_outer(outer: LoopId) -> Self {
+        Self {
+            kind: LinkKind::CascadeOuter,
+            other: outer,
+        }
+    }
+}
+
+impl LoopConfig {
+    /// The cascade outer loop, if this loop is a cascade inner loop.
+    pub fn cascade_outer(&self) -> Option<&LoopId> {
+        self.links
+            .iter()
+            .find(|l| l.kind == LinkKind::CascadeOuter)
+            .map(|l| &l.other)
+    }
 }
 
 /// Summary of a loop for the loop browser.

@@ -16,5 +16,6 @@ pub mod metrics;
 pub mod noise;
 pub mod pi;
 pub mod process;
+pub mod valve;
 
 pub use error::SimError;

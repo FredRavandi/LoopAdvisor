@@ -1,0 +1,42 @@
+{
+  "description": "Diagnostics acceptance matrix (M4). Each built-in single-fault scenario runs for `seconds` of simulated time with the default thresholds, once for each of `seeds` consecutive seeds (the scenario seed, plus 0 to seeds-1). Every listed check must reach at least Warn on its loop. A scenario marked quiet must give no Warn or Fail on any check. `metrics` check that the injected cause shows in a measured value (min and max). `group_source` names the loop that must be first (the likely source) in a common-oscillation group. Run by the lt-cli test `acceptance_matrix`.",
+  "seeds": 4,
+  "scenarios": [
+    { "scenario": "clean-flow", "seconds": 3600, "quiet": true },
+    { "scenario": "sticky-valve", "seconds": 7200,
+      "expect": [ { "loop": "FIC120", "checks": ["stiction", "oscillation"] } ] },
+    { "scenario": "sticky-valve-level", "seconds": 7200,
+      "expect": [ { "loop": "LIC130", "checks": ["stiction"] } ] },
+    { "scenario": "aggressive-tuning", "seconds": 7200,
+      "expect": [ { "loop": "FIC140", "checks": ["oscillation", "performance"] } ] },
+    { "scenario": "saturated", "seconds": 3600,
+      "expect": [ { "loop": "FIC150", "checks": ["saturation"] } ] },
+    { "scenario": "bad-data", "seconds": 3600,
+      "expect": [ { "loop": "FIC160", "checks": ["data_quality"] } ],
+      "metrics": [
+        { "loop": "FIC160", "check": "data_quality", "name": "time in gaps", "min": 8.0, "max": 10.5 },
+        { "loop": "FIC160", "check": "data_quality", "name": "time flat", "min": 7.0, "max": 10.0 }
+      ] },
+    { "scenario": "coarse-pv", "seconds": 3600,
+      "expect": [ { "loop": "FIC230", "checks": ["data_quality"] } ],
+      "metrics": [
+        { "loop": "FIC230", "check": "data_quality", "name": "time flat", "min": 0.0, "max": 0.0 }
+      ] },
+    { "scenario": "manual-heavy", "seconds": 3600,
+      "expect": [ { "loop": "FIC170", "checks": ["mode_usage"] } ] },
+    { "scenario": "noisy-derivative", "seconds": 3600,
+      "expect": [ { "loop": "FIC180", "checks": ["noise"] } ] },
+    { "scenario": "config-faults", "seconds": 3600,
+      "expect": [ { "loop": "FIC190", "checks": ["configuration"] } ] },
+    { "scenario": "interacting-loops", "seconds": 7200,
+      "expect": [ { "loop": "FIC200", "checks": ["stiction", "interaction"] },
+                  { "loop": "PIC202", "checks": ["interaction"] } ],
+      "group_source": "FIC200" },
+    { "scenario": "cascade-slow-inner", "seconds": 3600,
+      "expect": [ { "loop": "FIC212", "checks": ["cascade"] } ] },
+    { "scenario": "external-manual", "seconds": 3600,
+      "expect": [ { "loop": "FIC220", "checks": ["oscillation", "oscillation_source"] } ] },
+    { "scenario": "external-oscillation", "seconds": 3600,
+      "expect": [ { "loop": "FIC601", "checks": ["oscillation"] } ] }
+  ]
+}

@@ -3,8 +3,11 @@
 //! `stream` prints samples from the simulator, a replay file or a live
 //! controller as CSV on standard output; `discover` lists the loops of a
 //! controller; `check-emulator` compares a recorded CV with the instruction
-//! emulator; `scenarios` lists the built-in simulation scenarios. Live
+//! emulator; `diagnose` runs the loop-health checks on a scenario or a
+//! session; `scenarios` lists the built-in simulation scenarios. Live
 //! access is read-only and goes through the CIP allowlist proxy.
+
+mod diagnose;
 
 use anyhow::{Context, Result, anyhow, bail};
 use lt_comms::cip::{CipPath, MAX_REQUESTS_PER_S, PlcFamily, TagMapFile};
@@ -27,6 +30,8 @@ USAGE:
     loopadvisor-cli stream --source cip --address IP[:PORT] [CONNECTION] LOOPS [--seconds N]
     loopadvisor-cli discover --address IP[:PORT] [CONNECTION]
     loopadvisor-cli check-emulator --session SESSION.csv [--loop ID] [--tolerance PCT]
+    loopadvisor-cli diagnose (--scenario NAME | --scenario-file FILE.toml | --session SESSION.csv)
+                    [--seconds N] [--loop ID] [--json]
     loopadvisor-cli scenarios
     loopadvisor-cli --help | --version
 
@@ -44,6 +49,8 @@ LOOPS (stream --source cip; one of):
     --map FILE.toml           a tag-map file
     --discover                every loop that discovery finds
 
+diagnose runs a scenario for --seconds (default 3600) of simulated time and
+uses its true process models; a session uses no model unless identified.
 The default scenario is fopdt-basic. Live data and discovery only read; the
 proxy blocks anything else and stops with an alarm.
 ";
@@ -186,6 +193,19 @@ enum Command {
         loop_id: Option<String>,
         tolerance: f64,
     },
+    Diagnose {
+        input: DiagInput,
+        seconds: f64,
+        loop_id: Option<String>,
+        json: bool,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+enum DiagInput {
+    Scenario(String),
+    ScenarioFile(String),
+    Session(String),
 }
 
 fn parse_args(args: &[String]) -> Result<Command> {
@@ -197,7 +217,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "-h" | "--help" | "help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
         "scenarios" => return Ok(Command::Scenarios),
-        "stream" | "discover" | "check-emulator" => {}
+        "stream" | "discover" | "check-emulator" | "diagnose" => {}
         other => bail!("unknown command '{other}'\n\n{USAGE}"),
     }
     let (mut source, mut scenario, mut scenario_file, mut seconds, mut file) =
@@ -206,7 +226,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         packing: true,
         ..Conn::default()
     };
-    let (mut session, mut loop_id, mut tolerance) = (None, None, 1.0);
+    let (mut session, mut loop_id, mut tolerance, mut json) = (None, None, 1.0, false);
     while let Some(flag) = it.next() {
         let mut value = || {
             it.next()
@@ -252,6 +272,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
             "--map" => conn.map = Some(value()?),
             "--discover" => conn.discover = true,
             "--session" => session = Some(value()?),
+            "--json" => json = true,
             "--loop" => loop_id = Some(value()?),
             "--tolerance" => {
                 let v = value()?;
@@ -265,6 +286,20 @@ fn parse_args(args: &[String]) -> Result<Command> {
             }
             other => bail!("unknown option '{other}'\n\n{USAGE}"),
         }
+    }
+    if first == "diagnose" {
+        let input = match (scenario, scenario_file, session) {
+            (Some(s), None, None) => DiagInput::Scenario(s),
+            (None, Some(f), None) => DiagInput::ScenarioFile(f),
+            (None, None, Some(f)) => DiagInput::Session(f),
+            _ => bail!("diagnose needs exactly one of --scenario, --scenario-file or --session"),
+        };
+        return Ok(Command::Diagnose {
+            input,
+            seconds: seconds.unwrap_or(3600.0),
+            loop_id,
+            json,
+        });
     }
     let seconds = seconds.unwrap_or(60.0);
     match first.as_str() {
@@ -622,6 +657,36 @@ fn run(args: &[String]) -> Result<()> {
         Command::StreamReplay { file } => stream_replay(&file)?,
         Command::StreamCip { conn, seconds } => stream_cip(&conn, seconds)?,
         Command::Discover { conn } => discover(&conn)?,
+        Command::Diagnose {
+            input,
+            seconds,
+            loop_id,
+            json,
+        } => {
+            let collected = match input {
+                DiagInput::Scenario(n) => {
+                    diagnose::collect_sim(SimScenario::by_name(&n)?, seconds)?
+                }
+                DiagInput::ScenarioFile(f) => {
+                    let text = std::fs::read_to_string(&f)
+                        .with_context(|| format!("cannot read scenario file {f}"))?;
+                    let name = std::path::Path::new(&f)
+                        .file_stem()
+                        .map_or_else(|| "scenario".into(), |s| s.to_string_lossy().into_owned());
+                    diagnose::collect_sim(SimScenario::from_toml(&text, &f, &name)?, seconds)?
+                }
+                DiagInput::Session(f) => diagnose::collect_session(&f)?,
+            };
+            let rep = diagnose::run(&collected, &lt_diag::DiagThresholds::default());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&diagnose::to_json(&rep))?
+                );
+            } else {
+                diagnose::print(&rep, loop_id.as_deref());
+            }
+        }
         Command::CheckEmulator {
             file,
             loop_id,
@@ -671,6 +736,44 @@ mod tests {
             }
         );
         assert_eq!(parse_args(&args("scenarios")).unwrap(), Command::Scenarios);
+    }
+
+    #[test]
+    fn parses_diagnose() {
+        assert_eq!(
+            parse_args(&args("diagnose --scenario sticky-valve")).unwrap(),
+            Command::Diagnose {
+                input: DiagInput::Scenario("sticky-valve".into()),
+                seconds: 3600.0,
+                loop_id: None,
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_args(&args("diagnose --session s.csv --loop FIC101 --json")).unwrap(),
+            Command::Diagnose {
+                input: DiagInput::Session("s.csv".into()),
+                seconds: 3600.0,
+                loop_id: Some("FIC101".into()),
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_args(&args("diagnose --scenario-file a.toml --seconds 600")).unwrap(),
+            Command::Diagnose {
+                input: DiagInput::ScenarioFile("a.toml".into()),
+                seconds: 600.0,
+                loop_id: None,
+                json: false
+            }
+        );
+        for bad in [
+            "diagnose",
+            "diagnose --scenario a --session b",
+            "diagnose --scenario a --seconds 0",
+        ] {
+            assert!(parse_args(&args(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

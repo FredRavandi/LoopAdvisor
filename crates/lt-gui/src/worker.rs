@@ -365,6 +365,8 @@ pub(crate) fn default_config(id: &LoopId, period: Seconds) -> LoopConfig {
             source: "no metadata: spans assumed 0–100 %, instruction unknown".into(),
         },
         controller: None,
+        links: Vec::new(),
+        task_period: None,
     }
 }
 

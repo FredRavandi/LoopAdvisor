@@ -12,6 +12,8 @@ LoopAdvisor depends on open-source Rust crates listed in `Cargo.lock`. `cargo de
 | `libloading` | ISC | Used by the graphics stack to load system graphics libraries at run time. ISC is functionally equivalent to MIT. |
 | `plctag-sys` (libplctag 2.6.3) | MIT (crate) and MPL-2.0 or LGPL-2.0-or-later (libplctag), used under MPL-2.0 | The Logix protocol library (SPEC §6.2), statically linked and unmodified. Source: https://github.com/libplctag/libplctag (v2.6.3). The MPL-2.0 text is in `crates/lt-comms/licenses/libplctag-MPL-2.0.txt` and in the About box. Approved by the user on 2026-12-16 (DECISIONS D-027). |
 
+`rustfft` 6.4 (MIT or Apache-2.0) is used by `lt-diag` for the spectra and autocorrelations of the diagnostics. It brings `num-complex`, `num-integer`, `num-traits`, `primal-check`, `strength_reduce` and `transpose`, all MIT or Apache-2.0 and so inside the policy. It is on the approved list in `CLAUDE.md` §2.
+
 ## Fonts embedded in the desktop application
 
 The desktop application (`lt-gui`) embeds the default fonts of egui. Their licence texts are in `crates/lt-gui/licenses/` and are shown in the application under About.

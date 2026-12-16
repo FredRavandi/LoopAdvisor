@@ -26,6 +26,8 @@ lt-report = { path = "crates/lt-report" }
 lt-diag = { path = "crates/lt-diag" }
 toml = "1.2"
 crossbeam-channel = "0.5"
+# Spectra, ACF and bicoherence in lt-diag (M4). On the CLAUDE.md approved list.
+rustfft = "6.4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # GUI (M2). wgpu backend only; no accesskit (its Linux tree is unmaintained)

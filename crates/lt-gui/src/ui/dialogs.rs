@@ -226,6 +226,8 @@ pub fn import_config(f: &ImportForm) -> Result<LoopConfig, String> {
             source: "entered by the user at CSV import".into(),
         },
         controller: gains.map(ControllerSnapshot::new),
+        links: Vec::new(),
+        task_period: None,
     })
 }
 

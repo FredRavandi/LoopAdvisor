@@ -1,0 +1,16 @@
+# Diagnostics: noise passed to the valve by derivative action.
+title = "Noisy PV with derivative"
+description = "The clean flow process with a noisy transmitter (0.8 % sigma) and PID gains with derivative on the PV: the CV is busy and the valve travels far."
+period_s = 0.5
+seed = 108
+
+[[loops]]
+id = "FIC180"
+description = "Noisy flow with derivative"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 1.2, i_per_min = 7.2, d_min = 0.03 }
+initial = { sp = 50.0, cv = 50.0 }
+measurement = { noise_sd_pct = 0.8 }

@@ -1,0 +1,20 @@
+# Diagnostics: valve stiction on a self-regulating loop (Choudhury two-parameter
+# model, S = 4 %, J = 3 %) on a fast flow loop with typical low-gain, fast-reset
+# flow tuning.
+title = "Sticky valve (flow)"
+description = "Fast flow loop (FOPDT, tau 3 s, theta 1 s) with typical flow PI gains and a sticking valve: stiction band 4 % and slip jump 3 % of CV span. The PI controller and the valve form a limit cycle."
+period_s = 0.5
+seed = 102
+
+[[loops]]
+id = "FIC120"
+description = "Flow with a sticking valve"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 3.0, theta_s = 1.0 }
+gains = { form = "independent", p = 0.35, i_per_min = 9.0, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 300.0, sp = 55.0 }, { at_s = 2400.0, sp = 50.0 }]
+valve = { stiction_pct = 4.0, slip_jump_pct = 3.0 }
+measurement = { noise_sd_pct = 0.15, noise_tau_s = 0.5 }

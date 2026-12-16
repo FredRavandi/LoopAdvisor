@@ -1,0 +1,17 @@
+# Diagnostics: CV saturation and integral windup (undersized valve).
+title = "Saturated valve"
+description = "A flow loop whose valve is too small: the setpoint step at 600 s asks for more flow than the valve can pass, the CV sits at 100 % and the integral winds up until the setpoint comes back at 1800 s."
+period_s = 0.5
+seed = 105
+
+[[loops]]
+id = "FIC150"
+description = "Flow through an undersized valve"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 0.5, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 2.4, i_per_min = 14.4, d_min = 0.0 }
+initial = { sp = 50.0, cv = 70.0 }
+events = [{ at_s = 600.0, sp = 70.0 }, { at_s = 1800.0, sp = 50.0 }]
+measurement = { noise_sd_pct = 0.15, noise_tau_s = 0.5 }

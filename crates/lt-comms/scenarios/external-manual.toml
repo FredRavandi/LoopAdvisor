@@ -1,0 +1,18 @@
+# Diagnostics: an external oscillation, with a manual period that shows it.
+title = "External oscillation, with a manual period"
+description = "The external-oscillation flow loop (90 s sine at the process input), put in manual from 1800 s to 2400 s: the oscillation continues in manual, so its source is outside the loop."
+period_s = 0.5
+seed = 112
+
+[[loops]]
+id = "FIC220"
+description = "Product flow"
+instruction = "pide"
+pv_span = [0.0, 200.0]
+pv_unit = "t/h"
+process = { kind = "fopdt", k = 0.9, tau_s = 12.0, theta_s = 2.0 }
+gains = { form = "independent", p = 0.9, i_per_min = 4.5, d_min = 0.0 }
+initial = { sp = 100.0, cv = 50.0 }
+events = [{ at_s = 1800.0, mode = "manual" }, { at_s = 2400.0, mode = "auto" }]
+disturbances = [{ kind = "sine", amplitude_pct = 4.0, period_s = 90.0 }]
+measurement = { noise_sd_pct = 0.2, noise_tau_s = 0.5 }

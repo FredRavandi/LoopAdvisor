@@ -9,6 +9,12 @@ publish.workspace = true
 [dependencies]
 lt-core.workspace = true
 lt-sim.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

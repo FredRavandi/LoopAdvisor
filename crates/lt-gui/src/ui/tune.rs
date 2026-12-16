@@ -35,6 +35,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.label("Open a source and select a loop first.");
         return;
     };
+    // The gate needs the diagnostics: run them on the first visit.
+    if app.health.last_run.is_none() && !app.store.is_empty() {
+        app.request_health();
+    }
+    health_status(app, ui, &cfg);
+    cascade_notice(app, ui, &cfg);
+    // Gate: a failed stiction, saturation or data-quality check means the
+    // tuning below is not recommended (SPEC §9).
+    let gated = app
+        .health
+        .loop_health(&cfg.id)
+        .is_some_and(|h| super::health::gate_banner(ui, h));
     let mut changed = false;
     let Some(st) = app.selected_state() else {
         return;
@@ -231,7 +243,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .resizable(true)
         .default_size(width)
         .show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| numbers(ui, &cfg, &r, pending));
+            egui::ScrollArea::vertical().show(ui, |ui| numbers(ui, &cfg, &r, pending, gated));
         });
     egui::CentralPanel::default().show(ui, |ui| plots(ui, &r));
 }
@@ -354,6 +366,61 @@ fn model_editor(ui: &mut egui::Ui, model: &mut Option<ModelChoice>) -> bool {
     changed
 }
 
+/// One line on whether the loop-health gate has been evaluated.
+fn health_status(app: &App, ui: &mut egui::Ui, cfg: &LoopConfig) {
+    let h = &app.health;
+    let (text, color) = if h.pending.is_some() && h.result.is_none() {
+        ("Loop health: checking…".to_owned(), WARN)
+    } else if let Some(e) = &h.error {
+        (
+            format!("Loop health could not be checked ({e}): the gate has not been evaluated."),
+            WARN,
+        )
+    } else if let Some(r) = &h.result {
+        if r.report.loops.iter().any(|l| l.id == cfg.id) {
+            (
+                format!(
+                    "Loop health checked over {} (Health tab).",
+                    duration(r.range.1 - r.range.0)
+                ),
+                GOOD,
+            )
+        } else {
+            (
+                "Loop health was not analysed for this loop (Health tab): the gate has not been \
+                 evaluated."
+                    .to_owned(),
+                WARN,
+            )
+        }
+    } else {
+        ("Loop health: not checked yet.".to_owned(), WARN)
+    };
+    ui.label(RichText::new(text).color(color).small());
+}
+
+/// A cascade's outer loop should be tuned after its inner loop has a model.
+fn cascade_notice(app: &App, ui: &mut egui::Ui, cfg: &LoopConfig) {
+    let Some(info) = app.info() else { return };
+    for inner in info
+        .loops
+        .iter()
+        .filter(|l| l.cascade_outer() == Some(&cfg.id))
+    {
+        if app.loops.get(&inner.id).is_none_or(|s| s.model.is_none()) {
+            ui.colored_label(
+                WARN,
+                format!(
+                    "{} is the outer loop of the cascade with {}. Tune the inner loop first: it \
+                     has no model yet, and the outer loop's process includes the inner loop's \
+                     closed-loop response.",
+                    cfg.id, inner.id
+                ),
+            );
+        }
+    }
+}
+
 fn check(ui: &mut egui::Ui, ok: bool, text: String) {
     ui.colored_label(if ok { GOOD } else { BAD }, text);
 }
@@ -361,9 +428,13 @@ fn check(ui: &mut egui::Ui, ok: bool, text: String) {
 /// A robustness row: label and how to show one value (text, within policy).
 type RobustRow = (&'static str, fn(&Robustness) -> (String, bool));
 
-fn numbers(ui: &mut egui::Ui, cfg: &LoopConfig, r: &TuneResult, pending: bool) {
+fn numbers(ui: &mut egui::Ui, cfg: &LoopConfig, r: &TuneResult, pending: bool, gated: bool) {
     ui.horizontal(|ui| {
-        if r.recommended {
+        if r.recommended && gated {
+            super::badge(ui, "NOT RECOMMENDED", BAD).on_hover_text(
+                "A loop-health check that blocks tuning has failed. See the banner above.",
+            );
+        } else if r.recommended {
             super::badge(ui, "RECOMMENDED", GOOD).on_hover_text(
                 "Meets the robustness policy, the conversion is verified and the loop \
                  configuration is verified.",

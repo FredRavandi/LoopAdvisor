@@ -109,6 +109,140 @@ fn badge_and_disclaimer_are_on_every_tab() {
     app.shutdown();
 }
 
+/// Opens `scenario`, fast-forwards `seconds`, gives the selected loop a model
+/// and goes straight to the Tune tab (the Health tab is never visited).
+fn tune_screen(
+    ctx: &egui::Context,
+    app: &mut App,
+    scenario: &str,
+    seconds: f64,
+    model: ProcessModel,
+) -> String {
+    app.open(SourceSpec::Scenario(scenario.into()));
+    until(ctx, app, "data", |a| a.store.len() > 5);
+    app.command(crate::worker::WorkerCmd::FastForward(Seconds::new(seconds)));
+    until(ctx, app, "fast-forward", |a| {
+        a.store
+            .span()
+            .is_some_and(|(x, y)| y - x >= seconds - 100.0)
+    });
+    if let Some(st) = app.selected_state() {
+        st.model = Some(ModelChoice {
+            model,
+            source: "test".into(),
+        });
+    }
+    app.tab = Tab::Tune;
+    app.request_tune();
+    // The Tune tab starts the diagnostics itself on its first visit.
+    until(ctx, app, "tuning and diagnostics", |a| {
+        a.loops.values().any(|s| s.tune.is_some()) && a.health.result.is_some()
+    });
+    frame(ctx, app)
+}
+
+#[test]
+fn tune_is_gated_by_health_even_if_health_was_never_opened() {
+    let ctx = egui::Context::default();
+
+    // A sticking valve: banner, and the proposal is not recommended.
+    let mut app = app();
+    let text = tune_screen(
+        &ctx,
+        &mut app,
+        "sticky-valve",
+        7200.0,
+        ProcessModel::Fopdt {
+            k: PercentPerPercent::new(1.0),
+            tau: Seconds::new(3.0),
+            theta: Seconds::new(1.0),
+        },
+    );
+    assert!(text.contains("Fix this first"), "no gate banner:\n{text}");
+    assert!(text.contains("NOT RECOMMENDED"), "{text}");
+    app.shutdown();
+
+    // A healthy loop: no banner and a plain RECOMMENDED, so the badge path
+    // itself works and the absence above is the gate's doing.
+    let mut app = self::app();
+    let text = tune_screen(
+        &ctx,
+        &mut app,
+        "clean-flow",
+        3600.0,
+        ProcessModel::Fopdt {
+            k: PercentPerPercent::new(1.0),
+            tau: Seconds::new(10.0),
+            theta: Seconds::new(2.0),
+        },
+    );
+    assert!(!text.contains("Fix this first"), "{text}");
+    assert!(
+        text.contains("RECOMMENDED") && !text.contains("NOT RECOMMENDED"),
+        "{text}"
+    );
+    assert!(text.contains("Loop health checked"), "{text}");
+    app.shutdown();
+}
+
+#[test]
+fn tune_warns_when_the_outer_loop_is_tuned_before_the_inner_one() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.open(SourceSpec::Scenario("cascade-slow-inner".into()));
+    until(&ctx, &mut app, "data", |a| a.store.len() > 5);
+    let outer = app
+        .info()
+        .and_then(|i| i.loops.iter().position(|l| l.id.0 == "TIC211"))
+        .unwrap();
+    app.selected = Some(outer);
+    app.tab = Tab::Tune;
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("Tune the inner loop first"), "{text}");
+    // Once the inner loop has a model the notice goes.
+    let inner = LoopId("FIC212".into());
+    let st = app.selected_state().unwrap().clone();
+    app.loops.insert(inner, st);
+    app.loops.get_mut(&LoopId("FIC212".into())).unwrap().model = Some(ModelChoice {
+        model: ProcessModel::Fopdt {
+            k: PercentPerPercent::new(1.0),
+            tau: Seconds::new(20.0),
+            theta: Seconds::new(3.0),
+        },
+        source: "test".into(),
+    });
+    let text = frame(&ctx, &mut app);
+    assert!(!text.contains("Tune the inner loop first"), "{text}");
+    app.shutdown();
+}
+
+#[test]
+fn health_and_test_tabs_show_findings_and_the_checklist() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.open(SourceSpec::Scenario("interacting-loops".into()));
+    until(&ctx, &mut app, "data", |a| a.store.len() > 5);
+    app.command(crate::worker::WorkerCmd::FastForward(Seconds::new(7200.0)));
+    until(&ctx, &mut app, "fast-forward", |a| {
+        a.store.span().is_some_and(|(x, y)| y - x >= 7000.0)
+    });
+    app.tab = Tab::Health;
+    // The first visit runs the diagnostics.
+    until(&ctx, &mut app, "diagnostics", |a| a.health.result.is_some());
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains(DISCLAIMER), "no disclaimer on Health");
+    assert!(text.contains("Valve stiction"), "{text}");
+    assert!(text.contains("FIX THIS FIRST"), "{text}");
+    assert!(text.contains("Common oscillation"), "{text}");
+
+    // The Test tab lists the checklist and does not enable watching.
+    app.tab = Tab::Test;
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("Operators are informed"), "{text}");
+    assert!(text.contains(DISCLAIMER));
+    app.shutdown();
+}
+
 fn info(columns: Vec<SignalId>) -> SourceInfo {
     SourceInfo {
         kind: SourceKind::Sim,

@@ -1,7 +1,9 @@
-//! Analysis workers: model identification and tuning run off the UI thread.
+//! Analysis workers: model identification, tuning and loop-health
+//! diagnostics run off the UI thread.
 //!
-//! Two threads, one for identification (seconds) and one for tuning
-//! (milliseconds), so a long fit never delays a tuning update. Each thread
+//! Three threads, one for identification (seconds), one for tuning
+//! (milliseconds) and one for diagnostics (about a second), so a long job
+//! never delays a tuning update. Each thread
 //! keeps only the newest job when several are queued; the UI tags every job
 //! with an id and ignores results whose id is no longer current, so there
 //! is no need to cancel a running fit (decision D-022).
@@ -212,6 +214,49 @@ pub struct TuneResult {
     pub elapsed: Duration,
 }
 
+/// One loop's data for diagnostics. Signals in % of span.
+#[derive(Debug, Clone)]
+pub struct DiagLoop {
+    /// Its configuration.
+    pub config: LoopConfig,
+    /// Setpoint, % of PV span.
+    pub sp: Vec<f64>,
+    /// PV, % of PV span.
+    pub pv: Vec<f64>,
+    /// CV, % of CV span.
+    pub cv: Vec<f64>,
+    /// Mode codes, if recorded.
+    pub mode: Option<Vec<f64>>,
+    /// Model chosen on the Model tab, if any.
+    pub model: Option<ProcessModel>,
+}
+
+/// A diagnostics request over every loop of the source.
+#[derive(Debug, Clone)]
+pub struct DiagJob {
+    /// Job id.
+    pub id: u64,
+    /// Source times, seconds (shared by all loops).
+    pub t: Vec<f64>,
+    /// Loops.
+    pub loops: Vec<DiagLoop>,
+    /// Thresholds.
+    pub thresholds: lt_diag::DiagThresholds,
+}
+
+/// A diagnostics result.
+#[derive(Debug, Clone)]
+pub struct HealthResult {
+    /// Job id.
+    pub id: u64,
+    /// Source time range analysed.
+    pub range: (f64, f64),
+    /// The report.
+    pub report: lt_diag::HealthReport,
+    /// Time taken.
+    pub elapsed: Duration,
+}
+
 /// Results to the UI.
 #[derive(Debug, Clone)]
 pub enum AnalysisEvent {
@@ -219,6 +264,8 @@ pub enum AnalysisEvent {
     Model(Result<Box<ModelResult>, (u64, String)>),
     /// Tuning finished.
     Tune(Result<Box<TuneResult>, (u64, String)>),
+    /// Diagnostics finished.
+    Health(Result<Box<HealthResult>, (u64, String)>),
 }
 
 /// The UI's side of the analysis workers.
@@ -226,6 +273,7 @@ pub enum AnalysisEvent {
 pub struct Analysis {
     ident: Sender<IdentJob>,
     tune: Sender<TuneJob>,
+    diag: Sender<DiagJob>,
     /// Results.
     pub rx: Receiver<AnalysisEvent>,
 }
@@ -239,6 +287,11 @@ impl Analysis {
     /// Queues a tuning evaluation (replacing any queued one).
     pub fn tune(&self, job: TuneJob) {
         let _ = self.tune.send(job);
+    }
+
+    /// Queues a diagnostics run (replacing any queued one).
+    pub fn diagnose(&self, job: DiagJob) {
+        let _ = self.diag.send(job);
     }
 }
 
@@ -272,10 +325,11 @@ fn worker<J: Send + 'static>(
         .map_err(|e| format!("cannot start the analysis worker: {e}"))
 }
 
-/// Starts both workers.
+/// Starts the workers.
 pub fn spawn(wake: Wake) -> Result<Analysis, String> {
     let (ident_tx, ident_rx) = unbounded::<IdentJob>();
     let (tune_tx, tune_rx) = unbounded::<TuneJob>();
+    let (diag_tx, diag_rx) = unbounded::<DiagJob>();
     let (out_tx, out_rx) = unbounded::<AnalysisEvent>();
     worker(
         "ident-worker",
@@ -285,6 +339,15 @@ pub fn spawn(wake: Wake) -> Result<Analysis, String> {
         |j| AnalysisEvent::Model(run_identify(&j).map(Box::new).map_err(|e| (j.id, e))),
         |j| j.id,
         |id, e| AnalysisEvent::Model(Err((id, e))),
+    )?;
+    worker(
+        "diag-worker",
+        diag_rx,
+        out_tx.clone(),
+        wake.clone(),
+        |j| AnalysisEvent::Health(run_diagnose(&j).map(Box::new).map_err(|e| (j.id, e))),
+        |j| j.id,
+        |id, e| AnalysisEvent::Health(Err((id, e))),
     )?;
     worker(
         "tune-worker",
@@ -298,6 +361,7 @@ pub fn spawn(wake: Wake) -> Result<Analysis, String> {
     Ok(Analysis {
         ident: ident_tx,
         tune: tune_tx,
+        diag: diag_tx,
         rx: out_rx,
     })
 }
@@ -525,6 +589,47 @@ pub fn ident_warning(w: IdentWarning) -> &'static str {
         }
         IdentWarning::ParameterAtBound => "A parameter ended at the edge of its search range.",
     }
+}
+
+// --------------------------------------------------------------- diagnose
+
+/// Runs the loop-health diagnostics. The controller's current gains come
+/// from its configuration, the models from the Model tab.
+pub fn run_diagnose(job: &DiagJob) -> Result<HealthResult, String> {
+    let started = Instant::now();
+    let (Some(&t0), Some(&t1)) = (job.t.first(), job.t.last()) else {
+        return Err("no data to diagnose yet".into());
+    };
+    if job.loops.is_empty() {
+        return Err("no loops to diagnose".into());
+    }
+    let gains: Vec<Option<IdealGains>> = job
+        .loops
+        .iter()
+        .map(|l| l.config.controller.and_then(|s| current_gains(&s).ok()))
+        .collect();
+    let data: Vec<lt_diag::LoopData> = job
+        .loops
+        .iter()
+        .zip(&gains)
+        .map(|(l, g)| lt_diag::LoopData {
+            config: &l.config,
+            t: &job.t,
+            pv: &l.pv,
+            sp: &l.sp,
+            cv: &l.cv,
+            mode: l.mode.as_deref(),
+            model: l.model.as_ref(),
+            gains: *g,
+        })
+        .collect();
+    let report = lt_diag::diagnose(&data, &job.thresholds);
+    Ok(HealthResult {
+        id: job.id,
+        range: (t0, t1),
+        report,
+        elapsed: started.elapsed(),
+    })
 }
 
 // -------------------------------------------------------------------- tune
@@ -1060,6 +1165,8 @@ mod tests {
                 source: "test".into(),
             },
             controller: Some(snap),
+            links: Vec::new(),
+            task_period: None,
         }
     }
 

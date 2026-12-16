@@ -1,0 +1,20 @@
+# Diagnostics: poor data. Slow sampling, two gaps in the
+# data and a frozen transmitter.
+title = "Bad data"
+description = "The clean flow loop read badly: sampled every 3 s, no data for 120 s at 1000 s and 200 s at 2000 s, and the PV frozen for 300 s at 2600 s."
+period_s = 3.0
+seed = 106
+dropouts = [{ at_s = 1000.0, duration_s = 120.0 }, { at_s = 2000.0, duration_s = 200.0 }]
+
+[[loops]]
+id = "FIC160"
+description = "Flow with a poor measurement"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 0.6, i_per_min = 3.6, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 600.0, sp = 55.0 }]
+freeze = [{ at_s = 2600.0, duration_s = 300.0 }]
+measurement = { noise_sd_pct = 0.15, noise_tau_s = 0.5 }

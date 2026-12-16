@@ -1,0 +1,22 @@
+# Diagnostics: a loop that is mostly in manual.
+title = "Mostly in manual"
+description = "The clean flow loop, but the operators run it in manual from 300 s to 2700 s with occasional output moves."
+period_s = 0.5
+seed = 107
+
+[[loops]]
+id = "FIC170"
+description = "Flow run by hand"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 1.2, i_per_min = 7.2, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [
+  { at_s = 300.0, mode = "manual" },
+  { at_s = 900.0, cv = 53.0 },
+  { at_s = 1800.0, cv = 48.0 },
+  { at_s = 2700.0, mode = "auto" },
+]
+measurement = { noise_sd_pct = 0.15, noise_tau_s = 0.5 }

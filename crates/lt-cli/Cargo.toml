@@ -14,7 +14,10 @@ path = "src/main.rs"
 lt-core.workspace = true
 lt-comms.workspace = true
 lt-diag.workspace = true
+lt-sim.workspace = true
+lt-tuning.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 lt-report.workspace = true

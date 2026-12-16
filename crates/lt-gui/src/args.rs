@@ -12,6 +12,10 @@ pub enum StartTab {
     Model,
     /// Tune.
     Tune,
+    /// Health.
+    Health,
+    /// Test.
+    Test,
 }
 
 /// Parsed options.
@@ -66,7 +70,7 @@ Usage: loopadvisor [options]
   --tags KIND:TAG,...    loops for --connect (KIND is PID, PIDE, PPID, P_PIDE)
   --map FILE.toml        tag-map file for --connect
   --no-packing           one tag per request for --connect
-  --tab trend|model|tune start on this tab
+  --tab trend|model|tune|health|test   start on this tab
   --software-render      draw with the CPU adapter (WARP) instead of the GPU
   --bench SECONDS        run the frame-time benchmark, write the result, exit
   --screenshot PATH      save a BMP screenshot and exit
@@ -122,6 +126,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     "trend" => StartTab::Trend,
                     "model" => StartTab::Model,
                     "tune" => StartTab::Tune,
+                    "health" => StartTab::Health,
+                    "test" => StartTab::Test,
                     other => return Err(format!("--tab: unknown tab '{other}'")),
                 }
             }
@@ -185,7 +191,7 @@ mod tests {
     fn rejects_bad_options() {
         assert!(p("--bench").is_err());
         assert!(p("--bench -1").is_err());
-        assert!(p("--tab health").is_err());
+        assert!(p("--tab verify").is_err());
         assert!(p("--frobnicate").is_err());
         assert!(p("--scenario a --replay b.csv").is_err());
     }

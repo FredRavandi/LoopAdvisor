@@ -6,6 +6,7 @@
 //! minutes can never be passed where seconds are expected.
 
 pub mod config;
+pub mod diag;
 pub mod error;
 pub mod events;
 pub mod ring;

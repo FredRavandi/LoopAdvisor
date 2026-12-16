@@ -3,7 +3,9 @@
 
 mod connect;
 mod dialogs;
+mod health;
 mod model;
+mod test;
 mod trend;
 mod tune;
 
@@ -82,6 +84,8 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
             Tab::Trend => trend::show(app, ui),
             Tab::Model => model::show(app, ui),
             Tab::Tune => tune::show(app, ui),
+            Tab::Health => health::show(app, ui),
+            Tab::Test => test::show(app, ui),
             _ => {
                 ui.label("Not available yet.");
             }
@@ -264,7 +268,7 @@ fn tab_bar(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         for (i, (tab, name, note)) in Tab::ALL.iter().enumerate() {
             let enabled = note.is_none();
-            let text = if i < 3 {
+            let text = if i < 5 {
                 format!("{name}  {}", i + 1)
             } else {
                 (*name).to_owned()
@@ -339,6 +343,16 @@ fn loop_browser(app: &mut App, ui: &mut egui::Ui) {
                 selected,
                 RichText::new(format!("{name}\n")).strong(),
             ));
+            if let Some(h) = app.health.loop_health(&cfg.id) {
+                let pos = egui::pos2(ui.max_rect().right() - 8.0, r.rect.top() + 3.0);
+                ui.painter().text(
+                    pos,
+                    egui::Align2::RIGHT_TOP,
+                    format!("{:.0}", h.score),
+                    egui::FontId::proportional(12.0),
+                    health::score_color(h.score),
+                );
+            }
             let pos = r.rect.left_bottom() + egui::vec2(8.0, -16.0);
             ui.painter().text(
                 pos,

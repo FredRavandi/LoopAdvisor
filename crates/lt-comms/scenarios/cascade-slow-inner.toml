@@ -1,0 +1,30 @@
+# Diagnostics: a cascade whose inner loop is too slow for its outer loop.
+title = "Cascade with a slow inner loop"
+description = "Temperature TIC211 sets the setpoint of flow FIC212, but the inner flow process (tau 20 s) is almost as slow as the outer temperature (tau 30 s), so the cascade gives little benefit."
+period_s = 0.5
+seed = 111
+
+[[loops]]
+id = "TIC211"
+description = "Reactor temperature (outer)"
+instruction = "pide"
+pv_span = [0.0, 200.0]
+pv_unit = "degC"
+process = { kind = "fopdt", k = 1.0, tau_s = 30.0, theta_s = 5.0 }
+input_from = "FIC212"
+gains = { form = "independent", p = 0.8, i_per_min = 1.2, d_min = 0.0 }
+initial = { sp = 100.0, cv = 50.0 }
+events = [{ at_s = 600.0, sp = 106.0 }, { at_s = 2400.0, sp = 100.0 }]
+measurement = { noise_sd_pct = 0.1, noise_tau_s = 2.0 }
+
+[[loops]]
+id = "FIC212"
+description = "Coolant flow (inner, slow)"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+sp_from = "TIC211"
+process = { kind = "fopdt", k = 1.0, tau_s = 20.0, theta_s = 3.0 }
+gains = { form = "independent", p = 1.0, i_per_min = 3.0, d_min = 0.0 }
+initial = { cv = 50.0 }
+measurement = { noise_sd_pct = 0.15, noise_tau_s = 0.5 }

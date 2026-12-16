@@ -1,0 +1,17 @@
+# Diagnostics: oscillation caused by the tuning (linear loop, no stiction).
+title = "Aggressive tuning"
+description = "The clean flow process with PI gains close to the stability limit; noise keeps a lightly damped oscillation going. The oscillation is linear: stiction must not be reported."
+period_s = 0.5
+seed = 104
+
+[[loops]]
+id = "FIC140"
+description = "Over-tuned flow"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 4.5, i_per_min = 60.0, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [{ at_s = 600.0, sp = 53.0 }]
+measurement = { noise_sd_pct = 0.4, noise_tau_s = 0.5 }

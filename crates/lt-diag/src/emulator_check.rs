@@ -206,6 +206,8 @@ mod tests {
                 source: "test".into(),
             },
             controller: Some(ControllerSnapshot::new(gains)),
+            links: Vec::new(),
+            task_period: None,
         }
     }
 

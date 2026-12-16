@@ -14,8 +14,9 @@ Early development. In place:
 - M1: process models, Logix PID, PIDE and PPID emulation, model identification, tuning rules, robustness analysis and Logix gain conversion.
 - M2: the desktop application on simulations and recorded data, with Trend, Model and Tune screens.
 - M3: live read-only connection to one controller through the CIP allowlist proxy, loop discovery, tag maps, live trends with event markers, and a minimal audit log.
+- M4: loop-health diagnostics (data quality, mode, saturation, oscillation and its source, stiction, noise, performance, valve travel, configuration, cascade, interaction), a health score and ranking, the Health and Test tabs, and `loopadvisor-cli diagnose`.
 
-Diagnostics (M4), step tests, verification and reports (M5) do not exist yet. The live connection has been tested against libplctag's test server only; testing against Logix Echo and real controllers is in progress.
+Verification and reports (M5) do not exist yet. The live connection has been tested against libplctag's test server only; testing against Logix Echo and real controllers is in progress.
 
 ## Read-only guarantee
 
@@ -54,7 +55,7 @@ On virtual machines or remote desktops without a usable GPU, add `--software-ren
 | `crates/lt-comms` | `ReadOnlySource`, simulated, replay and live CIP sources, the CIP allowlist proxy |
 | `crates/lt-sim` | Process models and controller emulation |
 | `crates/lt-ident`, `lt-tuning` | Identification and tuning |
-| `crates/lt-diag`, `lt-report` | Event markers and the emulator check (diagnostics in M4); session files and the audit log (reports in M5) |
+| `crates/lt-diag`, `lt-report` | Diagnostics, step-test helpers, event markers and the emulator check; session files and the audit log (reports in M5) |
 | `crates/lt-gui`, `crates/lt-cli` | Desktop application and headless tool |
 | `xtask` | Guard and build tasks |
 | `testdata` | Golden data files and recorded CIP traffic |

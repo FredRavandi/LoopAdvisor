@@ -278,6 +278,8 @@ mod tests {
                 verified: true,
             },
             controller: None,
+            links: Vec::new(),
+            task_period: None,
         }
     }
 

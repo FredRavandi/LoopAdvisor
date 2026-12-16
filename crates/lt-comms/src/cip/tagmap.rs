@@ -14,7 +14,7 @@
 use super::attrs::TagName;
 use lt_core::config::{
     ControlAction, ControllerSnapshot, EquationForm, InstructionGains, LoopConfig, LoopId,
-    LoopKind, LoopMode, Provenance,
+    LoopKind, LoopLink, LoopMode, Provenance,
 };
 use lt_core::span::EuSpan;
 use lt_core::units::{
@@ -123,6 +123,10 @@ pub struct Fixed {
     pub pv_unit: Option<String>,
     /// CV unit label.
     pub cv_unit: Option<String>,
+    /// Links to other loops.
+    pub links: Vec<LoopLink>,
+    /// Task period, seconds, if given.
+    pub task_period_s: Option<f64>,
 }
 
 /// One entry of the built-in maps: (signal, member, VERIFY row).
@@ -430,6 +434,13 @@ pub struct LoopEntry {
     pub pv_unit: Option<String>,
     /// CV unit label.
     pub cv_unit: Option<String>,
+    /// Links to other loops, for example
+    /// `[{ kind = "cascade_outer", loop = "TIC100" }]`.
+    #[serde(default)]
+    pub links: Vec<LoopLink>,
+    /// Period of the task that runs the instruction, seconds. Not read from
+    /// the controller.
+    pub task_period_s: Option<f64>,
 }
 
 fn tag(s: &str) -> Result<TagName, String> {
@@ -448,7 +459,14 @@ impl LoopEntry {
             update_s: self.update_s,
             pv_unit: self.pv_unit.clone(),
             cv_unit: self.cv_unit.clone(),
+            links: self.links.clone(),
+            task_period_s: self.task_period_s,
         };
+        if let Some(p) = self.task_period_s
+            && !(p.is_finite() && p > 0.0 && p <= 3600.0)
+        {
+            return Err(format!("loop {id}: task_period_s must be 0 to 3600 s"));
+        }
         if kind == LoopKind::Custom {
             let need = |v: &Option<String>, what: &str| -> Result<TagName, String> {
                 tag(v
@@ -803,6 +821,8 @@ pub fn assemble(
         cv_unit: plan.fixed.cv_unit.clone(),
         provenance: Provenance { verified, source },
         controller,
+        links: plan.fixed.links.clone(),
+        task_period: plan.fixed.task_period_s.map(Seconds::new),
     })
 }
 
