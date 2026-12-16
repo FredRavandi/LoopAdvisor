@@ -11,6 +11,9 @@ handoffs/
 target/
 **/*.rs.bk
 
+# Release output of `cargo xtask release`
+dist/
+
 # Session data, captures and reports produced by the app
 *.session/
 sessions/

@@ -14,6 +14,7 @@ use lt_sim::process::ProcessModel;
 
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    super::help::show(ui, super::help::Topic::Model);
     let Some(cfg) = app.selected_config().cloned() else {
         ui.label("Open a source and select a loop first.");
         return;

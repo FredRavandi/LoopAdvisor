@@ -4,10 +4,13 @@
 mod connect;
 mod dialogs;
 mod health;
+mod help;
 mod model;
+mod report;
 mod test;
 mod trend;
 mod tune;
+mod verify;
 
 use crate::app::{App, Tab};
 use crate::plot::{duration, num};
@@ -86,9 +89,8 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
             Tab::Tune => tune::show(app, ui),
             Tab::Health => health::show(app, ui),
             Tab::Test => test::show(app, ui),
-            _ => {
-                ui.label("Not available yet.");
-            }
+            Tab::Verify => verify::show(app, ui),
+            Tab::Report => report::show(app, ui),
         }
     });
     let ctx = ui.ctx().clone();
@@ -268,7 +270,7 @@ fn tab_bar(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         for (i, (tab, name, note)) in Tab::ALL.iter().enumerate() {
             let enabled = note.is_none();
-            let text = if i < 5 {
+            let text = if i < 7 {
                 format!("{name}  {}", i + 1)
             } else {
                 (*name).to_owned()

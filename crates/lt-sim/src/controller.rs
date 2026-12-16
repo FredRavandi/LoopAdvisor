@@ -7,6 +7,7 @@
 use crate::error::{SimError, require};
 use lt_core::config::ControlAction;
 use lt_core::units::{Percent, PercentPerPercent, Seconds};
+use serde::{Deserialize, Serialize};
 
 /// A discrete-time feedback controller executed once per period.
 pub trait Controller {
@@ -29,7 +30,7 @@ pub trait Controller {
 /// ```text
 /// u = Kc·( e + (1/Ti)·∫e dt + Td·de/dt )
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct IdealGains {
     /// Controller gain, % of CV span per % of PV span.
     pub kc: PercentPerPercent,

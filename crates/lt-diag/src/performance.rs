@@ -106,7 +106,8 @@ pub fn harris_index(e: &[f64], dt: f64, theta: f64) -> Option<f64> {
     (var > 0.0).then(|| (mv / var).clamp(0.0, 1.0))
 }
 
-/// Performance: IAE and error σ in automatic, overshoot and settling after
+/// Performance: IAE, error σ and PV σ (PV variability, % of span, which
+/// includes setpoint moves) in automatic, overshoot and settling after
 /// setpoint steps, and the Harris index when a model gives the dead time.
 pub fn performance(d: &LoopData, p: &Prepared, th: &DiagThresholds) -> DiagResult {
     let e = p.auto_error();
@@ -115,6 +116,7 @@ pub fn performance(d: &LoopData, p: &Prepared, th: &DiagThresholds) -> DiagResul
     }
     let iae = e.iter().map(|v| v.abs()).sum::<f64>() / e.len() as f64;
     let sd = std_dev(e);
+    let pv_sd = std_dev(&p.pv[p.auto.clone()]);
     let horizon = d.model.and_then(response_time).map(|rt| 10.0 * rt);
     let steps = step_responses(p, horizon);
     let theta = d.model.map(|m| m.theta().get());
@@ -122,7 +124,7 @@ pub fn performance(d: &LoopData, p: &Prepared, th: &DiagThresholds) -> DiagResul
 
     let mut status = DiagStatus::Ok;
     let mut notes = vec![format!(
-        "mean absolute error {iae:.2} %, error σ {sd:.2} % in automatic"
+        "mean absolute error {iae:.2} %, error σ {sd:.2} %, PV σ {pv_sd:.2} % in automatic"
     )];
     let worst_over = steps
         .iter()
@@ -184,6 +186,7 @@ pub fn performance(d: &LoopData, p: &Prepared, th: &DiagThresholds) -> DiagResul
     let mut r = DiagResult::new(DiagId::Performance, status, capitalise(&text))
         .metric("mean absolute error", iae, "%")
         .metric("error σ", sd, "%")
+        .metric("PV σ", pv_sd, "%")
         .metric("setpoint steps", steps.len() as f64, "")
         .metric("worst overshoot", worst_over, "%");
     if let Some(h) = harris {

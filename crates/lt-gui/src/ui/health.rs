@@ -71,6 +71,7 @@ pub fn gate_banner(ui: &mut egui::Ui, h: &LoopHealth) -> bool {
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     super::tune::banner(ui);
+    super::help::show(ui, super::help::Topic::Health);
     if app.info().is_none() {
         ui.label("Open a source first.");
         return;

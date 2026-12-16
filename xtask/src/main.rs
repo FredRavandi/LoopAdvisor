@@ -7,11 +7,13 @@
 //! cargo xtask check-ui-nonblocking  no blocking calls in UI-thread code
 //! cargo xtask ab-server             builds the loopback-only ab_server test server
 //! cargo xtask ci                    every check in CLAUDE.md §4, stops at the first failure
+//! cargo xtask release               release build, dist/ with SHA-256 files, optional signing
 //! ```
 
 mod abserver;
 mod nonblocking;
 mod readonly;
+mod release;
 mod unsafety;
 
 use std::path::{Path, PathBuf};
@@ -196,10 +198,14 @@ fn main() -> ExitCode {
         "check-unsafe" => check_unsafe(),
         "ab-server" => ab_server(),
         "ci" => ci(),
+        "release" => release::run(&workspace_root(), || {
+            check_readonly()?;
+            check_unsafe()
+        }),
         _ => {
             eprintln!(
                 "usage: cargo xtask <check-readonly | check-unsafe | deny-fixture | \
-                 check-ui-nonblocking | ab-server | ci>"
+                 check-ui-nonblocking | ab-server | ci | release>"
             );
             return ExitCode::from(2);
         }

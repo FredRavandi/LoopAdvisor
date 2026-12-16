@@ -116,6 +116,9 @@ pub enum AuditEvent {
         user: String,
         /// Application version.
         app_version: String,
+        /// SHA-256 of the running executable, if it could be read.
+        #[serde(default)]
+        exe_sha256: Option<String>,
     },
     /// A session ended.
     SessionEnd {
@@ -130,6 +133,9 @@ pub enum AuditEvent {
         controller: String,
         /// Poll period in seconds.
         poll_period_s: f64,
+        /// Request cap per second.
+        #[serde(default)]
+        max_requests_per_s: Option<f64>,
     },
     /// Disconnected from a controller, by the user or after an error.
     Disconnect {
@@ -164,6 +170,9 @@ pub enum AuditEvent {
         time: SystemTime,
         /// Path written.
         path: String,
+        /// SHA-256 of the file, if it was computed (reports).
+        #[serde(default)]
+        sha256: Option<String>,
     },
     /// The proxy refused a request.
     ProxyAlarm(ProxyAlarm),

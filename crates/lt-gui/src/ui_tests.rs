@@ -13,7 +13,7 @@ use lt_sim::process::ProcessModel;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 fn app() -> App {
-    let (io, _thread) = io::spawn(None, None, io::no_wake()).unwrap();
+    let (io, _thread) = io::spawn(None, None, None, io::no_wake()).unwrap();
     let analysis = analysis::spawn(io::no_wake()).unwrap();
     let settings = Settings {
         spool: false,
@@ -75,11 +75,19 @@ fn badge_and_disclaimer_are_on_every_tab() {
     let mut app = app();
     app.open(SourceSpec::Scenario("fopdt-basic".into()));
     until(&ctx, &mut app, "data", |a| a.store.len() > 5);
-    for tab in [Tab::Trend, Tab::Model, Tab::Tune] {
+    // The status bar carries the disclaimer on every tab. The tabs that
+    // show or lead to a recommendation also carry the banner, so the text
+    // appears twice there. `contains` alone would pass on the status bar.
+    for tab in Tab::ALL.map(|(t, _, _)| t) {
         app.tab = tab;
         let text = frame(&ctx, &mut app);
         assert!(text.contains(READ_ONLY), "{tab:?}: no read-only badge");
-        assert!(text.contains(DISCLAIMER), "{tab:?}: no disclaimer");
+        let banner = !matches!(tab, Tab::Trend | Tab::Model);
+        assert_eq!(
+            text.matches(DISCLAIMER).count(),
+            if banner { 2 } else { 1 },
+            "{tab:?}: disclaimer count"
+        );
     }
 
     // A recommendation on the Tune tab shows the instruction's members and
@@ -330,8 +338,15 @@ fn a_silent_worker_never_blocks_a_frame() {
 /// every non-ASCII character in the strings of the application's source.
 #[test]
 fn every_character_in_the_ui_has_a_glyph() {
-    const SOURCES: [&str; 11] = [
+    const SOURCES: [&str; 18] = [
         include_str!("analysis.rs"),
+        include_str!("saved.rs"),
+        include_str!("ui/connect.rs"),
+        include_str!("ui/health.rs"),
+        include_str!("ui/help.rs"),
+        include_str!("ui/report.rs"),
+        include_str!("ui/test.rs"),
+        include_str!("ui/verify.rs"),
         include_str!("app.rs"),
         include_str!("files.rs"),
         include_str!("io.rs"),
@@ -420,4 +435,169 @@ fn live_status_and_alarm_banner() {
     // The badge stays until the next connection.
     assert!(text.contains("PROXY ALARM"));
     app.shutdown();
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("loopadvisor-gui-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn a_gain_change_is_detected_verified_and_reported() {
+    let ctx = egui::Context::default();
+    let dir = temp_dir("verify");
+    let mut app = app();
+    app.settings.data_dir = Some(dir.clone());
+    app.open(SourceSpec::Scenario("retune".into()));
+    until(&ctx, &mut app, "data", |a| a.store.len() > 5);
+    app.command(crate::worker::WorkerCmd::FastForward(Seconds::new(2300.0)));
+    until(&ctx, &mut app, "the first part", |a| {
+        a.store.span().is_some_and(|(_, y)| y >= 2290.0)
+    });
+    // The model the scenario was built with, so the verdict is about the
+    // gains and not about identification.
+    if let Some(st) = app.selected_state() {
+        st.model = Some(ModelChoice {
+            model: ProcessModel::Fopdt {
+                k: PercentPerPercent::new(1.0),
+                tau: Seconds::new(10.0),
+                theta: Seconds::new(2.0),
+            },
+            source: "test".into(),
+        });
+        st.y0 = 50.0;
+        st.u0 = 50.0;
+    }
+    app.tab = Tab::Tune;
+    app.request_tune();
+    until(&ctx, &mut app, "tuning", |a| {
+        a.loops.values().any(|s| s.tune.is_some())
+    });
+
+    // Before the record, the Verify tab says what to do.
+    app.tab = Tab::Verify;
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("Nothing recorded"), "{text}");
+    assert_eq!(text.matches(DISCLAIMER).count(), 2, "banner and status bar");
+
+    app.record_before();
+    assert!(app.selected_state().unwrap().before.is_some());
+    let text = frame(&ctx, &mut app);
+    assert!(
+        text.contains("Waiting for the simulated controller"),
+        "{text}"
+    );
+
+    // Run past the gain change at 2400 s and the setpoint step at 3000 s.
+    app.command(crate::worker::WorkerCmd::FastForward(Seconds::new(1700.0)));
+    until(&ctx, &mut app, "the gain change", |a| {
+        a.loops.values().any(|s| s.applied.is_some())
+    });
+    let applied = app.selected_state().unwrap().applied.unwrap();
+    assert_eq!(applied.how, lt_report::verify::HowApplied::Detected);
+    assert!(
+        (2399.0..2406.0).contains(&applied.at),
+        "detected at {}",
+        applied.at
+    );
+    until(&ctx, &mut app, "the later setpoint steps", |a| {
+        a.store.span().is_some_and(|(_, y)| y >= 3500.0)
+    });
+    // The tab runs a check by itself as soon as the gains are known, which
+    // may be before the later steps have been read. Ask again now that the
+    // whole response is in the buffer, so the result does not depend on how
+    // many rows one frame drains.
+    if let Some(st) = app.selected_state() {
+        st.verify = None;
+        st.verify_error = None;
+    }
+    app.request_verify();
+    until(&ctx, &mut app, "verification", |a| {
+        a.loops.values().any(|s| s.verify.is_some())
+    });
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("As predicted"), "{text}");
+    assert!(text.contains("detected from the controller"), "{text}");
+    assert_eq!(text.matches(DISCLAIMER).count(), 2, "banner and status bar");
+    // The KPI table is below the first screen: check the data behind it.
+    let v = app.loops.values().find_map(|s| s.verify.clone()).unwrap();
+    assert!(v.rows.len() >= 8, "{:?}", v.rows);
+    let both = v
+        .rows
+        .iter()
+        .filter(|r| r.before.is_some() && r.after.is_some())
+        .count();
+    assert!(both >= 5, "{:?}", v.rows);
+
+    // The report.
+    app.tab = Tab::Report;
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("Verification"), "{text}");
+    assert_eq!(text.matches(DISCLAIMER).count(), 2, "banner and status bar");
+    app.report.xlsx = true;
+    app.request_report();
+    until(&ctx, &mut app, "the report", |a| a.report.last.is_some());
+    let out = app.report.last.clone().unwrap();
+    let html = std::fs::read_to_string(&out.html).unwrap();
+    assert!(html.contains(DISCLAIMER));
+    assert!(html.contains("As predicted"));
+    assert!(out.csv.exists());
+    assert!(out.xlsx.as_ref().is_some_and(|p| p.exists()));
+    let exe = std::fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+    assert_eq!(
+        exe.lines().filter(|l| l.contains("\"export\"")).count(),
+        3,
+        "{exe}"
+    );
+    assert!(exe.contains(&out.html_sha256), "{exe}");
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_analysis_file_is_saved_next_to_the_session_and_restored_on_open() {
+    let ctx = egui::Context::default();
+    let dir = temp_dir("analysis");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/replay");
+    for f in ["basic.csv", "basic.meta.json"] {
+        std::fs::copy(src.join(f), dir.join(f)).unwrap();
+    }
+    let session = dir.join("basic.csv");
+    let mut app = app();
+    app.open(SourceSpec::Session(session.clone()));
+    until(&ctx, &mut app, "data", |a| a.store.len() >= 5);
+    assert_eq!(
+        app.analysis_path(),
+        Some(dir.join("basic.analysis.json")),
+        "next to the session"
+    );
+    if let Some(st) = app.selected_state() {
+        st.notes = "checked with the operator <b>".into();
+        st.choice = ChoiceKind::Fast;
+        st.manual = [3.0, 20.0, 0.0];
+    }
+    app.save_analysis();
+    let path = dir.join("basic.analysis.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "analysis file not written");
+        frame(&ctx, &mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Wait for the write to finish before reading it back.
+    std::thread::sleep(Duration::from_millis(200));
+    app.close_source();
+    assert!(app.loops.is_empty());
+
+    app.open(SourceSpec::Session(session));
+    until(&ctx, &mut app, "the restored analysis", |a| {
+        a.loops.values().any(|s| s.notes.contains("operator"))
+    });
+    let st = app.loops.values().next().unwrap();
+    assert_eq!(st.notes, "checked with the operator <b>");
+    assert_eq!(st.choice, ChoiceKind::Fast);
+    assert_eq!(st.manual, [3.0, 20.0, 0.0]);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

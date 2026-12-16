@@ -23,6 +23,10 @@
 //! events = [{ at_s = 30.0, sp = 75.0 }, { at_s = 120.0, mode = "manual" }]
 //! ```
 //!
+//! An event can also change the controller's gains, as an engineer would in
+//! Studio 5000: `{ at_s = 900.0, gains = { form = "independent", p = 0.8,
+//! i_per_min = 5.0 } }` (same keys and form as the loop's `gains`).
+//!
 //! Optional per loop: `description`, `cv_span`, `cv_unit`, `options` (CV
 //! limits and instruction options), `sp_from` (cascade: this loop's SP is the
 //! named loop's CV mapped onto this loop's PV span; the named loop must come
@@ -72,6 +76,15 @@ pub enum SimEvent {
         /// New output, % of CV span.
         cv: Percent,
     },
+    /// The engineer applies new gains (the instruction's own members). The
+    /// controller restarts bumplessly from its current output, and the
+    /// configuration read afterwards shows the new gains.
+    Gains {
+        /// Time from the start of the run.
+        at: Seconds,
+        /// New gains, in the same form as the loop's.
+        gains: InstructionGains,
+    },
 }
 
 impl SimEvent {
@@ -80,7 +93,8 @@ impl SimEvent {
         match *self {
             SimEvent::Setpoint { at, .. }
             | SimEvent::Manual { at, .. }
-            | SimEvent::Output { at, .. } => at,
+            | SimEvent::Output { at, .. }
+            | SimEvent::Gains { at, .. } => at,
         }
     }
 }
@@ -237,6 +251,7 @@ const BUILT_IN: &[(&str, &str)] = &[
         "external-manual",
         include_str!("../scenarios/external-manual.toml"),
     ),
+    ("retune", include_str!("../scenarios/retune.toml")),
 ];
 
 impl SimScenario {
@@ -509,6 +524,8 @@ enum ModeFile {
 struct EventFile {
     at_s: f64,
     #[serde(default)]
+    gains: Option<GainsFile>,
+    #[serde(default)]
     sp: Option<f64>,
     #[serde(default)]
     mode: Option<ModeFile>,
@@ -728,6 +745,7 @@ impl LoopFile {
             (None, Some(sp)) => Eu::new(finite(sp, "initial.sp")?),
             (None, None) => return Err("initial.sp is required (unless sp_from is set)".into()),
         };
+        let controller_form = controller.gains.form();
         let mut events = Vec::new();
         for (k, e) in self.events.iter().enumerate() {
             let at = Seconds::new(non_negative(e.at_s, &format!("events[{k}].at_s"))?);
@@ -758,8 +776,20 @@ impl LoopFile {
                 });
                 any = true;
             }
+            if let Some(g) = &e.gains {
+                let gains = g
+                    .validate(instruction)
+                    .map_err(|m| format!("events[{k}]: {m}"))?;
+                if gains.form() != controller_form {
+                    return Err(format!(
+                        "events[{k}]: the new gains must be in the loop's form ({controller_form:?})"
+                    ));
+                }
+                events.push(SimEvent::Gains { at, gains });
+                any = true;
+            }
             if !any {
-                return Err(format!("events[{k}] needs sp, mode or cv"));
+                return Err(format!("events[{k}] needs sp, mode, cv or gains"));
             }
         }
         events.sort_by(|a, b| a.at().get().total_cmp(&b.at().get()));
@@ -1037,6 +1067,25 @@ process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 1.0 }
 gains = { form = "dependent", kc = 1.0, ti_min = 0.2 }
 initial = { sp = 50.0, cv = 50.0 }
 "#;
+
+    #[test]
+    fn gains_event_parses_and_must_keep_the_form() {
+        let ok = format!(
+            "{GOOD}events = [{{ at_s = 100.0, gains = {{ form = \"dependent\", kc = 2.0, ti_min = 0.5 }} }}]\n"
+        );
+        let sc = SimScenario::from_toml(&ok, "x", "t").unwrap();
+        match sc.loops[0].events[0] {
+            SimEvent::Gains { at, gains } => {
+                assert_eq!(at.get(), 100.0);
+                assert!(matches!(gains, InstructionGains::VelocityDependent { .. }));
+            }
+            ref e => panic!("unexpected event {e:?}"),
+        }
+        let wrong_form = format!(
+            "{GOOD}events = [{{ at_s = 100.0, gains = {{ form = \"independent\", p = 2.0, i_per_min = 4.0, d_min = 0.0 }} }}]\n"
+        );
+        assert!(err(&wrong_form).contains("form"), "{}", err(&wrong_form));
+    }
 
     #[test]
     fn malformed_files_report_file_and_field() {

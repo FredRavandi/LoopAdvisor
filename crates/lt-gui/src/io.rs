@@ -7,11 +7,16 @@ use crate::settings::{self, Settings};
 use crate::worker::{Row, Wake};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use lt_core::config::SignalId;
+use lt_core::events::AuditEvent;
 use lt_core::session::SessionMeta;
-use lt_report::SessionWriter;
+use lt_report::analysis_file::AnalysisFile;
+use lt_report::report::{Outputs, build::Job};
+use lt_report::sha256::file_sha256_hex;
+use lt_report::{AuditLog, SessionWriter};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Work for the I/O thread.
 #[derive(Debug)]
@@ -54,6 +59,8 @@ pub enum IoCmd {
         columns: Vec<SignalId>,
         /// Rows.
         rows: Vec<Row>,
+        /// Audit log to record the file in, with its SHA-256.
+        audit: Option<PathBuf>,
     },
     /// Write a text file (bench results).
     WriteText {
@@ -74,6 +81,21 @@ pub enum IoCmd {
         /// RGBA bytes, row-major from the top.
         rgba: Vec<u8>,
     },
+    /// Build and write a report ([`IoEvent::Report`]). The files are logged
+    /// as exports in the audit log at `audit`, with their SHA-256.
+    Report {
+        /// The request; the executable's hash is filled in here.
+        job: Box<Job>,
+        /// Audit log to record the files in.
+        audit: Option<PathBuf>,
+    },
+    /// Read an analysis file ([`IoEvent::Analysis`]).
+    ReadAnalysis {
+        /// The file.
+        path: PathBuf,
+        /// A missing file is not an error (opening a session looks for one).
+        optional: bool,
+    },
     /// Flush and end the thread.
     Shutdown,
 }
@@ -89,6 +111,15 @@ pub enum IoEvent {
         id: u64,
         /// Data rows written.
         rows: u64,
+    },
+    /// A report was written, or why it was not.
+    Report(Result<Box<Outputs>, String>),
+    /// An analysis file was read. `None` means there is none (optional).
+    Analysis {
+        /// The file asked for.
+        path: PathBuf,
+        /// The contents, or why they cannot be used.
+        file: Result<Option<Box<AnalysisFile>>, String>,
     },
     /// Something failed.
     Error(String),
@@ -109,13 +140,14 @@ pub struct IoHandle {
 pub fn spawn(
     settings_path: Option<PathBuf>,
     log_path: Option<PathBuf>,
+    audit_path: Option<PathBuf>,
     wake: Wake,
 ) -> Result<(IoHandle, std::thread::JoinHandle<()>), String> {
     let (tx, rx) = unbounded::<IoCmd>();
     let (ev_tx, ev_rx) = unbounded::<IoEvent>();
     let thread = std::thread::Builder::new()
         .name("io-worker".into())
-        .spawn(move || run(rx, ev_tx, settings_path, log_path, wake))
+        .spawn(move || run(rx, ev_tx, settings_path, log_path, audit_path, wake))
         .map_err(|e| format!("cannot start the I/O worker: {e}"))?;
     Ok((IoHandle { tx, rx: ev_rx }, thread))
 }
@@ -137,6 +169,43 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
 
 /// Largest spool, rows (about 1 GB for ten loops).
 const MAX_SPOOL_ROWS: u64 = 2_000_000;
+
+static EXE_SHA256: OnceLock<Option<String>> = OnceLock::new();
+
+/// SHA-256 of the running executable, computed once (it is read from disk,
+/// so call it from the I/O thread only).
+pub fn exe_sha256() -> Option<String> {
+    EXE_SHA256
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| file_sha256_hex(&p).ok())
+        })
+        .clone()
+}
+
+/// The cached audit log of the I/O thread. A failure to write is logged and
+/// never fatal; the log is reopened if the data folder changes.
+struct Audit(Option<AuditLog>);
+
+impl Audit {
+    fn log(&mut self, path: &Path, event: &AuditEvent) {
+        if self.0.as_ref().is_none_or(|l| l.path() != path) {
+            self.0 = match AuditLog::open(path) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    tracing::warn!("audit log not written: {e}");
+                    None
+                }
+            };
+        }
+        if let Some(l) = self.0.as_mut()
+            && let Err(e) = l.append(event)
+        {
+            tracing::warn!("audit log: {e}");
+        }
+    }
+}
 
 static SPOOL_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -165,8 +234,21 @@ fn run(
     ev: Sender<IoEvent>,
     settings_path: Option<PathBuf>,
     log_path: Option<PathBuf>,
+    audit_path: Option<PathBuf>,
     wake: Wake,
 ) {
+    let mut audit = Audit(None);
+    if let Some(p) = &audit_path {
+        audit.log(
+            p,
+            &AuditEvent::SessionStart {
+                time: SystemTime::now(),
+                user: lt_report::report::build::windows_user(),
+                app_version: env!("CARGO_PKG_VERSION").into(),
+                exe_sha256: exe_sha256(),
+            },
+        );
+    }
     let mut spool: Option<Spool> = None;
     let mut log = log_path.as_deref().and_then(open_log);
     let report = |e: IoEvent| {
@@ -280,6 +362,7 @@ fn run(
                 meta,
                 columns,
                 rows,
+                audit: audit_to,
             } => {
                 let res = ensure_parent(&path).and_then(|()| {
                     let mut w =
@@ -290,7 +373,19 @@ fn run(
                     w.flush().map_err(|e| e.to_string())
                 });
                 match res {
-                    Ok(()) => report(IoEvent::Wrote(path)),
+                    Ok(()) => {
+                        if let Some(p) = &audit_to {
+                            audit.log(
+                                p,
+                                &AuditEvent::Export {
+                                    time: SystemTime::now(),
+                                    path: path.display().to_string(),
+                                    sha256: file_sha256_hex(&path).ok(),
+                                },
+                            );
+                        }
+                        report(IoEvent::Wrote(path));
+                    }
                     Err(e) => report(IoEvent::Error(format!("export failed: {e}"))),
                 }
             }
@@ -319,8 +414,55 @@ fn run(
                     Err(e) => report(IoEvent::Error(e)),
                 }
             }
+            IoCmd::Report {
+                mut job,
+                audit: audit_to,
+            } => {
+                job.meta.exe_sha256 = exe_sha256();
+                match job.run() {
+                    Ok(out) => {
+                        if let Some(p) = &audit_to {
+                            for f in out.files() {
+                                let sha256 = if f == out.html {
+                                    Some(out.html_sha256.clone())
+                                } else {
+                                    file_sha256_hex(f).ok()
+                                };
+                                audit.log(
+                                    p,
+                                    &AuditEvent::Export {
+                                        time: SystemTime::now(),
+                                        path: f.display().to_string(),
+                                        sha256,
+                                    },
+                                );
+                            }
+                        }
+                        report(IoEvent::Report(Ok(Box::new(out))));
+                    }
+                    Err(e) => report(IoEvent::Report(Err(e.to_string()))),
+                }
+            }
+            IoCmd::ReadAnalysis { path, optional } => {
+                let file = if optional && !path.exists() {
+                    Ok(None)
+                } else {
+                    AnalysisFile::read(&path)
+                        .map(|f| Some(Box::new(f)))
+                        .map_err(|e| e.to_string())
+                };
+                report(IoEvent::Analysis { path, file });
+            }
             IoCmd::Shutdown => break,
         }
+    }
+    if let Some(p) = &audit_path {
+        audit.log(
+            p,
+            &AuditEvent::SessionEnd {
+                time: SystemTime::now(),
+            },
+        );
     }
     if let Some(mut s) = spool.take() {
         let _ = s.writer.flush();
@@ -425,7 +567,7 @@ mod tests {
     fn export_and_settings_are_written_by_the_worker() {
         let dir = std::env::temp_dir().join(format!("loopadvisor-io-{}", std::process::id()));
         let settings_path = dir.join("settings.toml");
-        let (io, thread) = spawn(Some(settings_path.clone()), None, no_wake()).unwrap();
+        let (io, thread) = spawn(Some(settings_path.clone()), None, None, no_wake()).unwrap();
         io.tx.send(IoCmd::SaveSettings(Box::default())).unwrap();
         let out = dir.join("x.txt");
         io.tx

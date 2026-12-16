@@ -102,6 +102,29 @@ mod tests {
     }
 
     #[test]
+    fn lines_written_before_m5_still_read() {
+        let t = r#"{"secs_since_epoch":0,"nanos_since_epoch":0}"#;
+        let start =
+            format!(r#"{{"event":"session_start","time":{t},"user":"u","app_version":"0.1.0"}}"#);
+        let connect =
+            format!(r#"{{"event":"connect","time":{t},"controller":"c","poll_period_s":0.25}}"#);
+        let export = format!(r#"{{"event":"export","time":{t},"path":"p"}}"#);
+        for line in [start, connect, export] {
+            let e: AuditEvent = serde_json::from_str(&line).unwrap();
+            match e {
+                AuditEvent::SessionStart { exe_sha256, .. } => assert!(exe_sha256.is_none()),
+                AuditEvent::Connect {
+                    max_requests_per_s, ..
+                } => {
+                    assert!(max_requests_per_s.is_none());
+                }
+                AuditEvent::Export { sha256, .. } => assert!(sha256.is_none()),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn appends_and_never_rewrites() {
         let path = temp("append");
         let t = SystemTime::UNIX_EPOCH;
@@ -109,6 +132,7 @@ mod tests {
             time: t,
             controller: "10.0.0.5 path 1,0".into(),
             poll_period_s: 0.25,
+            max_requests_per_s: Some(20.0),
         };
         let alarm = AuditEvent::ProxyAlarm(ProxyAlarm {
             time: t,

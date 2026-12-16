@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 lt-core.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

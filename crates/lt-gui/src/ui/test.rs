@@ -21,6 +21,7 @@ const STEP_PCT: f64 = 0.5;
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     super::tune::banner(ui);
+    super::help::show(ui, super::help::Topic::Test);
     let Some(cfg) = app.selected_config().cloned() else {
         ui.label("Open a source and select a loop first.");
         return;

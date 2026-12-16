@@ -172,8 +172,14 @@ pub enum WorkerEvent {
     Alarm(Box<lt_core::events::ProxyAlarm>),
     /// Live source: detected events, per loop.
     Markers(Vec<(LoopId, lt_diag::Event)>),
-    /// Live source: a loop's configuration changed.
-    Config(Box<LoopConfig>),
+    /// A loop's configuration changed (gains, spans, form), seen at source
+    /// time `at`. Rows before `at` have already been sent.
+    Config {
+        /// The new configuration.
+        config: Box<LoopConfig>,
+        /// Source time of the change, to the re-read period.
+        at: Seconds,
+    },
 }
 
 /// The UI's side of a worker.
@@ -213,6 +219,9 @@ const MAX_BATCH: usize = 2000;
 const BATCH_TIME: Duration = Duration::from_millis(20);
 /// Longest wait between command checks.
 const MAX_WAIT: Duration = Duration::from_millis(250);
+/// How often a simulated source's loop configurations are re-read, in source
+/// seconds. A gain change is dated to this precision.
+const CONFIG_EVERY: f64 = 2.0;
 
 /// Starts a worker thread for `spec`. `spool_dir`, if given, receives a
 /// session spool of a simulated or live source through `io`. A live source
@@ -387,7 +396,38 @@ fn median_period(src: &mut dyn ReadOnlySource, columns: &[SignalId]) -> Seconds 
     Seconds::new(d.get(d.len() / 2).copied().unwrap_or(1.0))
 }
 
+/// Re-reads each loop's configuration and returns the ones that differ from
+/// `known`, which is updated. A failed read leaves the loop as it was.
+fn changed_configs(known: &mut [LoopConfig], src: &mut dyn ReadOnlySource) -> Vec<LoopConfig> {
+    let mut changed = Vec::new();
+    for k in known.iter_mut() {
+        if let Ok(new) = src.read_loop_config(&k.id)
+            && new != *k
+        {
+            *k = new.clone();
+            changed.push(new);
+        }
+    }
+    changed
+}
+
 impl Worker {
+    /// Sends the batched rows to the spool and the UI. Empty batches send
+    /// nothing.
+    fn flush(&self, batch: &mut Vec<Row>) -> Flow {
+        if batch.is_empty() {
+            return Flow::Continue;
+        }
+        let rows = std::mem::take(batch);
+        if let Some(id) = self.spool {
+            let _ = self.io.send(IoCmd::SpoolRows {
+                id,
+                rows: rows.clone(),
+            });
+        }
+        self.send(WorkerEvent::Rows(rows))
+    }
+
     pub(crate) fn send(&self, e: WorkerEvent) -> Flow {
         let mut e = e;
         loop {
@@ -559,6 +599,8 @@ impl Worker {
         let columns = info.columns.clone();
         let kind = info.kind;
         let start_t = info.time_range.map_or(0.0, |(a, _)| a.get());
+        let mut known: Vec<LoopConfig> = info.loops.clone();
+        let mut next_cfg = start_t + CONFIG_EVERY;
         if let Flow::Stop = self.send(WorkerEvent::Opened(Box::new(info))) {
             return Ok(());
         }
@@ -656,11 +698,31 @@ impl Worker {
                 if pending.is_none() {
                     match src.read_samples(&columns) {
                         Ok(s) => {
+                            let t = s.t;
                             pending = Some(Row {
-                                t: s.t,
+                                t,
                                 utc: s.utc,
                                 values: s.values.into_iter().map(|(_, v)| v).collect(),
                             });
+                            if kind == SourceKind::Sim && t.get() >= next_cfg {
+                                next_cfg = t.get() + CONFIG_EVERY;
+                                let changed = changed_configs(&mut known, src.as_mut());
+                                if !changed.is_empty() {
+                                    // Rows before the change go first.
+                                    if let Flow::Stop = self.flush(&mut batch) {
+                                        return Ok(());
+                                    }
+                                    for config in changed {
+                                        let ev = WorkerEvent::Config {
+                                            config: Box::new(config),
+                                            at: t,
+                                        };
+                                        if let Flow::Stop = self.send(ev) {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Err(SourceError::EndOfData) => {
                             finished = true;
@@ -695,17 +757,8 @@ impl Worker {
                     break;
                 }
             }
-            if !batch.is_empty() {
-                let rows = std::mem::take(&mut batch);
-                if let Some(id) = self.spool {
-                    let _ = self.io.send(IoCmd::SpoolRows {
-                        id,
-                        rows: rows.clone(),
-                    });
-                }
-                if let Flow::Stop = self.send(WorkerEvent::Rows(rows)) {
-                    return Ok(());
-                }
+            if let Flow::Stop = self.flush(&mut batch) {
+                return Ok(());
             }
             if finished {
                 pacer.set_playing(wall(), false, last_t);
@@ -804,6 +857,41 @@ mod tests {
             );
             assert_eq!(r.values.len(), info.columns.len());
         }
+        h.stop();
+    }
+
+    #[test]
+    fn a_simulated_gain_change_is_reported_with_its_time_after_the_earlier_rows() {
+        let (io_tx, _io_rx) = crossbeam_channel::unbounded();
+        let h = spawn(
+            SourceSpec::Scenario("retune".into()),
+            io_tx,
+            None,
+            None,
+            noop(),
+        )
+        .unwrap();
+        h.cmd
+            .send(WorkerCmd::FastForward(Seconds::new(2500.0)))
+            .unwrap();
+        let (mut last_row, mut change) = (-1.0_f64, None);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while change.is_none() && Instant::now() < deadline {
+            match h.events.recv_timeout(Duration::from_millis(100)) {
+                Ok(WorkerEvent::Rows(r)) => {
+                    last_row = r.last().map_or(last_row, |x| x.t.get());
+                }
+                Ok(WorkerEvent::Config { config, at }) => change = Some((config, at, last_row)),
+                Ok(WorkerEvent::Failed(e)) => panic!("worker failed: {e}"),
+                _ => {}
+            }
+        }
+        let (config, at, rows_before) = change.expect("no Config event");
+        assert_eq!(config.id.0, "FIC112");
+        // Gains change at 2400 s; the re-read is every 2 s of source time.
+        assert!((2399.0..2403.0).contains(&at.get()), "at {}", at.get());
+        // Every row sent before the event is earlier than it.
+        assert!(rows_before < at.get(), "{rows_before} vs {}", at.get());
         h.stop();
     }
 

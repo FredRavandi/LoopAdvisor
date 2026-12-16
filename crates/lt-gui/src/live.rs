@@ -138,6 +138,7 @@ impl Worker {
         }
         let controller = controller_label(&connect);
         let poll = connect.poll_period;
+        let max_rate = connect.max_requests_per_s;
         let discovering = matches!(connect.loops, LoopSelection::Discover { .. });
         let mut src = CipSource::new(connect).map_err(|e| e.to_string())?;
 
@@ -153,6 +154,7 @@ impl Worker {
             time: SystemTime::now(),
             controller: controller.clone(),
             poll_period_s: poll.get(),
+            max_requests_per_s: Some(max_rate),
         });
         if discovering {
             audit.log(&AuditEvent::Discovery {
@@ -304,9 +306,10 @@ impl Worker {
                                 if let Some(e) = detectors[i].config(last_t, &new) {
                                     markers.push((c.id.clone(), e));
                                     *c = new.clone();
-                                    if let Flow::Stop =
-                                        self.send(WorkerEvent::Config(Box::new(new)))
-                                    {
+                                    if let Flow::Stop = self.send(WorkerEvent::Config {
+                                        config: Box::new(new),
+                                        at: last_t,
+                                    }) {
                                         return Ok(());
                                     }
                                 }

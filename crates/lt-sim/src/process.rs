@@ -32,10 +32,12 @@ use crate::complex::Complex;
 use crate::error::{SimError, require};
 use crate::linalg::Mat;
 use lt_core::units::{IntegratingGain, PercentPerPercent, Seconds};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// A linear process model with dead time.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProcessModel {
     /// First order plus dead time.
     Fopdt {

@@ -101,6 +101,12 @@ pub struct Settings {
     pub health_auto_refresh: bool,
     /// Diagnostic thresholds (`[diagnostics]`).
     pub diagnostics: lt_diag::DiagThresholds,
+    /// Verification thresholds (`[verify]`).
+    pub verify: lt_diag::verify::VerifyThresholds,
+    /// Engineer name for reports; empty means the Windows user.
+    pub engineer: String,
+    /// Smallest setpoint step that verification uses, % of span.
+    pub verify_min_step_pct: f64,
 }
 
 impl Default for Settings {
@@ -119,6 +125,9 @@ impl Default for Settings {
             p_pide_types: vec!["P_PIDE".into()],
             health_auto_refresh: true,
             diagnostics: lt_diag::DiagThresholds::default(),
+            verify: lt_diag::verify::VerifyThresholds::default(),
+            engineer: String::new(),
+            verify_min_step_pct: 1.0,
         }
     }
 }
@@ -148,6 +157,11 @@ impl Settings {
         self.recent.truncate(10);
         self.recent_controllers.truncate(10);
         self.diagnostics = self.diagnostics.sanitised();
+        self.verify = self.verify.sanitised();
+        if !(self.verify_min_step_pct.is_finite() && self.verify_min_step_pct > 0.0) {
+            self.verify_min_step_pct = 1.0;
+        }
+        self.engineer = self.engineer.trim().chars().take(80).collect();
         self
     }
 
@@ -247,6 +261,16 @@ mod tests {
                 .unwrap()
                 .contains("[diagnostics]")
         );
+        // Verification thresholds and the engineer name.
+        let p = parse("engineer = \"  F. Test  \"\nverify_min_step_pct = -1.0\n[verify]\nnrmse_good = 0.2\nspeed_ratio = 0.5\n").unwrap();
+        assert_eq!(p.engineer, "F. Test");
+        assert_eq!(p.verify_min_step_pct, 1.0);
+        assert_eq!(p.verify.nrmse_good, 0.2);
+        assert_eq!(
+            p.verify.speed_ratio,
+            lt_diag::verify::VerifyThresholds::default().speed_ratio
+        );
+        assert!(to_text(&Settings::default()).unwrap().contains("[verify]"));
     }
 
     #[test]

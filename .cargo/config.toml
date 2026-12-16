@@ -9,5 +9,13 @@ rustflags = [
     "-C", "link-arg=/IGNORE:4286",
 ]
 
+# plctag-sys decides between a static library and plctag.dll from the target
+# features of its *build script*. With `--target`, Cargo does not give the
+# build script the rustflags above, so `cargo build --target ...` linked
+# plctag.dll and the program did not start without it. This forces the static
+# library for every kind of build (CLAUDE.md §2: libplctag statically linked).
+[env]
+LIBPLCTAG_STATIC = "1"
+
 [alias]
 xtask = "run --quiet -p xtask --"

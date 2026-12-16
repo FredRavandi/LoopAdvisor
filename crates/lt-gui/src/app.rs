@@ -8,7 +8,7 @@
 
 use crate::analysis::{
     self, Analysis, AnalysisEvent, DiagJob, DiagLoop, HealthResult, IdentJob, Method, ModelResult,
-    Structure, TuneChoice, TuneJob, TuneResult,
+    Structure, TuneChoice, TuneJob, TuneResult, VerifyJob, VerifyOutput,
 };
 use crate::args::{Args, StartTab};
 use crate::files::{self, Detected, FileReply, Pick};
@@ -23,6 +23,10 @@ use lt_core::config::{LoopConfig, LoopId, LoopKind, SignalKind};
 use lt_core::session::SessionMeta;
 use lt_core::time::format_utc;
 use lt_core::units::{Eu, Percent, Seconds};
+use lt_report::analysis_file::{self, AnalysisFile};
+use lt_report::report::build::{Job as ReportJob, utc_text, windows_user};
+use lt_report::report::{Meta, Outputs, ReportData, Row as ReportRow};
+use lt_report::verify::{AppliedRecord, BeforeRecord, HowApplied, Window};
 use lt_sim::controller::IdealGains;
 use lt_sim::process::ProcessModel;
 use lt_tuning::envelope::ModelErrors;
@@ -38,7 +42,7 @@ pub const DRAIN_BUDGET: Duration = Duration::from_millis(4);
 /// Frames longer than this are logged.
 const SLOW_FRAME: Duration = Duration::from_millis(100);
 
-/// Tabs. Verify and Report arrive in M5.
+/// Tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     /// Trends.
@@ -51,9 +55,9 @@ pub enum Tab {
     Health,
     /// Guided step tests.
     Test,
-    /// Verification (M5).
+    /// Verification after a change.
     Verify,
-    /// Reports (M5).
+    /// Reports.
     Report,
 }
 
@@ -65,12 +69,8 @@ impl Tab {
         (Tab::Tune, "Tune", None),
         (Tab::Health, "Health", None),
         (Tab::Test, "Test", None),
-        (
-            Tab::Verify,
-            "Verify",
-            Some("Before/after verification arrives in M5."),
-        ),
-        (Tab::Report, "Report", Some("Reports arrive in M5.")),
+        (Tab::Verify, "Verify", None),
+        (Tab::Report, "Report", None),
     ];
 }
 
@@ -223,10 +223,26 @@ pub struct LoopState {
     pub step_at: Option<(f64, String)>,
     /// Test tab: models kept from earlier tests, with a label.
     pub tests: Vec<(String, ProcessModel)>,
+    /// Verify tab: what was stored before the change.
+    pub before: Option<BeforeRecord>,
+    /// Verify tab: the gains applied.
+    pub applied: Option<AppliedRecord>,
+    /// Verify tab: gains typed in, in the instruction's member units.
+    pub applied_input: [f64; 3],
+    /// Verify tab: source time from which the typed gains apply.
+    pub applied_at: f64,
+    /// Verify tab: running verification.
+    pub verify_pending: Option<(u64, Instant)>,
+    /// Verify tab: last verification.
+    pub verify: Option<Box<VerifyOutput>>,
+    /// Verify tab: last error.
+    pub verify_error: Option<String>,
+    /// Report tab: the engineer's notes.
+    pub notes: String,
 }
 
 impl LoopState {
-    fn new(cfg: &LoopConfig) -> Self {
+    pub(crate) fn new(cfg: &LoopConfig) -> Self {
         let manual = cfg
             .controller
             .and_then(|s| analysis::current_gains(&s).ok())
@@ -259,8 +275,35 @@ impl LoopState {
             armed_at: None,
             step_at: None,
             tests: Vec::new(),
+            before: None,
+            applied: None,
+            applied_input: [0.0; 3],
+            applied_at: 0.0,
+            verify_pending: None,
+            verify: None,
+            verify_error: None,
+            notes: String::new(),
         }
     }
+}
+
+/// Length of the data stored as "before" when no A–B selection is set,
+/// seconds.
+pub const BEFORE_DEFAULT_S: f64 = 3600.0;
+
+/// Report tab state.
+#[derive(Debug, Clone, Default)]
+pub struct ReportState {
+    /// Also write the workbook.
+    pub xlsx: bool,
+    /// A report is being written.
+    pub pending: bool,
+    /// The files of the last report.
+    pub last: Option<Outputs>,
+    /// Why the last report failed.
+    pub error: Option<String>,
+    /// The analysis file last saved or loaded.
+    pub analysis_file: Option<PathBuf>,
 }
 
 /// Longest stretch of the trend buffer given to the diagnostics, seconds.
@@ -428,6 +471,10 @@ enum DemoStep {
     WaitData,
     WaitModel,
     WaitTune,
+    /// Verify and Report tabs: running on until the gains change.
+    WaitChange,
+    /// Verify and Report tabs: waiting for the verification.
+    WaitVerify,
     Done,
 }
 
@@ -531,6 +578,8 @@ pub struct App {
     pub loops: HashMap<LoopId, LoopState>,
     /// Loop-health diagnostics.
     pub health: HealthState,
+    /// Report tab.
+    pub report: ReportState,
     /// Dialogs.
     pub dialogs: Dialogs,
     /// The last CIP proxy alarm. It outlives the source it closed.
@@ -572,6 +621,8 @@ impl App {
             StartTab::Tune => Tab::Tune,
             StartTab::Health => Tab::Health,
             StartTab::Test => Tab::Test,
+            StartTab::Verify => Tab::Verify,
+            StartTab::Report => Tab::Report,
         };
         let window = settings.trend_window_s;
         let mut app = Self {
@@ -586,6 +637,7 @@ impl App {
             trend: TrendView::new(window),
             loops: HashMap::new(),
             health: HealthState::default(),
+            report: ReportState::default(),
             dialogs: Dialogs::default(),
             alarm: None,
             markers: VecDeque::new(),
@@ -613,10 +665,13 @@ impl App {
             app.open(SourceSpec::Scenario(name));
         } else if args.demo {
             app.demo = Some(DemoStep::WaitOpen);
-            let name = args
-                .scenario
-                .clone()
-                .unwrap_or_else(|| "fopdt-basic".into());
+            // Verify and Report need a gain change: the `retune` scenario has one.
+            let default = if matches!(start_tab, Tab::Verify | Tab::Report) {
+                "retune"
+            } else {
+                "fopdt-basic"
+            };
+            let name = args.scenario.clone().unwrap_or_else(|| default.into());
             app.open(SourceSpec::Scenario(name));
         } else if let Some(s) = &args.scenario {
             app.open(SourceSpec::Scenario(s.clone()));
@@ -716,6 +771,10 @@ impl App {
         self.markers.clear();
         self.loops.clear();
         self.health = HealthState::default();
+        self.report.pending = false;
+        self.report.last = None;
+        self.report.error = None;
+        self.report.analysis_file = None;
         self.selected = None;
         self.trend = TrendView::new(self.settings.trend_window_s);
     }
@@ -875,22 +934,16 @@ impl App {
         self.request_tune();
     }
 
-    /// Re-evaluates the selected loop's tuning.
-    pub fn request_tune(&mut self) {
-        let Some(cfg) = self.selected_config().cloned() else {
-            return;
-        };
-        let id = self.job_id();
+    /// The tuning request for `cfg` from its loop state, if it has a model.
+    fn tune_job(&self, cfg: &LoopConfig, id: u64) -> Option<TuneJob> {
         let errors = ModelErrors {
             gain: self.settings.envelope.gain_pct / 100.0,
             tau: self.settings.envelope.tau_pct / 100.0,
             theta: self.settings.envelope.theta_pct / 100.0,
         };
         let band = self.settings.settle_band_pct / 100.0;
-        let Some(st) = self.loops.get_mut(&cfg.id) else {
-            return;
-        };
-        let Some(m) = &st.model else { return };
+        let st = self.loops.get(&cfg.id)?;
+        let m = st.model.as_ref()?;
         let choice = match st.choice {
             ChoiceKind::Slow => TuneChoice::Preset(presets::Speed::Slow),
             ChoiceKind::Medium => TuneChoice::Preset(presets::Speed::Medium),
@@ -903,17 +956,31 @@ impl App {
                 td: Seconds::new(st.manual[2].max(0.0)),
             }),
         };
-        self.analysis.tune(TuneJob {
+        Some(TuneJob {
             id,
-            config: cfg,
+            config: cfg.clone(),
             model: m.model,
             choice,
             y0: Percent::new(st.y0),
             u0: Percent::new(st.u0),
             errors,
             band,
-        });
-        st.tune_pending = Some(id);
+        })
+    }
+
+    /// Re-evaluates the selected loop's tuning.
+    pub fn request_tune(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            return;
+        };
+        let id = self.job_id();
+        let Some(job) = self.tune_job(&cfg, id) else {
+            return;
+        };
+        self.analysis.tune(job);
+        if let Some(st) = self.loops.get_mut(&cfg.id) {
+            st.tune_pending = Some(id);
+        }
     }
 
     /// Runs the diagnostics on every loop over the last [`HEALTH_MAX_S`] of
@@ -1002,6 +1069,388 @@ impl App {
             meta: Box::new(meta),
             columns: self.store.columns().to_vec(),
             rows,
+            audit: Some(dir.join("audit.jsonl")),
+        });
+    }
+
+    // ---------------------------------------------------- verify and report
+
+    /// The name written into reports and the analysis file: the one in the
+    /// settings, else the Windows user.
+    pub fn engineer_name(&self) -> String {
+        let e = self.settings.engineer.trim();
+        if e.is_empty() {
+            windows_user()
+        } else {
+            e.to_owned()
+        }
+    }
+
+    /// The loop state of `cfg`, created if the loop has none yet.
+    fn state_of(&mut self, cfg: &LoopConfig) -> &mut LoopState {
+        self.loops
+            .entry(cfg.id.clone())
+            .or_insert_with(|| LoopState::new(cfg))
+    }
+
+    /// Stores the model, the proposal and the window of data before a
+    /// change (SPEC §15). The Verify tab compares what happens after the
+    /// change with this record.
+    pub fn record_before(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            return;
+        };
+        let Some((a, b)) = self.store.span() else {
+            self.note("No data yet.", true);
+            return;
+        };
+        let window = self
+            .trend
+            .selection()
+            .unwrap_or(((b - BEFORE_DEFAULT_S).max(a), b));
+        let st = self.state_of(&cfg);
+        let (Some(m), Some(t)) = (st.model.as_ref(), st.tune.as_ref()) else {
+            self.note("Tune first: there is no proposal to record.", true);
+            return;
+        };
+        let proposed = match analysis::instruction_gains(&cfg, &t.proposed.gains) {
+            Ok(g) => g,
+            Err(e) => {
+                self.note(format!("Cannot record the proposal: {e}"), true);
+                return;
+            }
+        };
+        let current = cfg.controller.map(|s| s.gains);
+        let choice_text = match st.choice {
+            ChoiceKind::Slow => "slow preset",
+            ChoiceKind::Medium => "medium preset",
+            ChoiceKind::Fast => "fast preset",
+            ChoiceKind::Rule => "rule chosen from the library",
+            ChoiceKind::Current => "the controller's current gains",
+            ChoiceKind::Manual => "gains typed in",
+        };
+        st.applied_input = analysis::members(cfg.kind, &proposed)
+            .iter()
+            .map(|m| m.value)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or([0.0; 3]);
+        st.applied_at = b;
+        st.before = Some(BeforeRecord {
+            loop_id: cfg.id.0.clone(),
+            at: b,
+            model: m.model,
+            model_text: analysis::describe_model(&m.model),
+            choice_text: choice_text.into(),
+            current,
+            proposed,
+            window,
+        });
+        st.applied = None;
+        st.verify = None;
+        st.verify_error = None;
+        st.verify_pending = None;
+        self.note(
+            format!(
+                "Recorded the proposal for {} and the data from {} to {}. Verify tab: enter or wait for the new gains.",
+                cfg.id,
+                crate::plot::hms(window.0),
+                crate::plot::hms(window.1)
+            ),
+            false,
+        );
+    }
+
+    /// Takes the typed gains as the gains applied from `applied_at`.
+    pub fn set_applied_by_hand(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            return;
+        };
+        let st = self.state_of(&cfg);
+        let Some(before) = st.before.as_ref() else {
+            return;
+        };
+        st.applied = Some(AppliedRecord {
+            how: HowApplied::ByHand,
+            at: st.applied_at,
+            gains: analysis::with_members(&before.proposed, st.applied_input),
+        });
+        st.verify = None;
+        st.verify_error = None;
+    }
+
+    /// A loop's configuration was read again and differs: keep it, and if a
+    /// "before" record exists and the gains changed, record them as applied
+    /// from `at`.
+    fn on_config(&mut self, config: LoopConfig, at: Seconds) {
+        if let Some(info) = self.active.as_mut().and_then(|a| a.info.as_mut())
+            && let Some(slot) = info.loops.iter_mut().find(|l| l.id == config.id)
+        {
+            *slot = config.clone();
+        }
+        let Some(st) = self.loops.get_mut(&config.id) else {
+            return;
+        };
+        let (Some(before), Some(snap)) = (st.before.as_ref(), config.controller) else {
+            return;
+        };
+        let known = st.applied.map(|a| a.gains).or(before.current);
+        if known == Some(snap.gains) {
+            return;
+        }
+        st.applied = Some(AppliedRecord {
+            how: HowApplied::Detected,
+            at: at.get(),
+            gains: snap.gains,
+        });
+        st.verify = None;
+        st.verify_error = None;
+        self.note(
+            format!(
+                "New gains detected on {} at {}. Make a small setpoint step in the controller, then check it on the Verify tab.",
+                config.id,
+                crate::plot::hms(at.get())
+            ),
+            false,
+        );
+    }
+
+    /// Compares the response after the change with the prediction.
+    pub fn request_verify(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            return;
+        };
+        let Some(st) = self.loops.get(&cfg.id) else {
+            return;
+        };
+        let (Some(before), Some(applied)) = (st.before.clone(), st.applied) else {
+            return;
+        };
+        let fail = |app: &mut Self, why: &str| {
+            if let Some(st) = app.loops.get_mut(&cfg.id) {
+                st.verify_error = Some(why.into());
+            }
+        };
+        let Some((_, end)) = self.store.span() else {
+            fail(self, "No data yet.");
+            return;
+        };
+        let window = |w: WindowData| Window {
+            t: w.t,
+            sp: w.sp,
+            pv: w.pv,
+            cv: w.cv,
+            mode: w.mode,
+        };
+        let b = self
+            .loop_window(&cfg, before.window.0, before.window.1)
+            .map(window);
+        let a = self.loop_window(&cfg, applied.at, end).map(window);
+        let (Some(b), Some(a)) = (b, a) else {
+            fail(self, "This loop has no PV and CV data.");
+            return;
+        };
+        if b.t.len() < 20 {
+            fail(
+                self,
+                "The data before the change is no longer in the buffer. Open the recording again or raise the buffer length in Settings.",
+            );
+            return;
+        }
+        if a.t.len() < 20 {
+            fail(self, "Too little data since the change: wait for more.");
+            return;
+        }
+        let id = self.job_id();
+        self.analysis.verify(VerifyJob {
+            id,
+            config: cfg.clone(),
+            model: before.model,
+            applied: applied.gains,
+            before: b,
+            after: a,
+            min_step_pct: self.settings.verify_min_step_pct,
+            diag: self.settings.diagnostics.clone(),
+            verify: self.settings.verify,
+        });
+        if let Some(st) = self.loops.get_mut(&cfg.id) {
+            st.verify_pending = Some((id, Instant::now()));
+            st.verify_error = None;
+        }
+    }
+
+    /// Where the analysis file of the open source lives: next to the session
+    /// file, or next to the spool of a simulated or live source.
+    pub fn analysis_path(&self) -> Option<PathBuf> {
+        let a = self.active.as_ref()?;
+        let session = match &a.spec {
+            SourceSpec::Session(p) => p.clone(),
+            SourceSpec::Simple { path, .. } => path.clone(),
+            _ => a.info.as_ref()?.spool.clone()?,
+        };
+        Some(analysis_file::path_for(&session))
+    }
+
+    /// Saves every loop's choices and records through the I/O worker.
+    pub fn save_analysis(&mut self) {
+        let Some(path) = self.analysis_path() else {
+            self.note(
+                "There is no session file to save the analysis next to. Turn on session spooling in Settings or open a session file.",
+                true,
+            );
+            return;
+        };
+        let mut file = AnalysisFile::new(
+            utc_text(SystemTime::now()),
+            env!("CARGO_PKG_VERSION"),
+            &self.engineer_name(),
+        );
+        for (id, st) in &self.loops {
+            file.loops.insert(id.0.clone(), crate::saved::save(st));
+        }
+        match file.to_text() {
+            Ok(text) => {
+                let _ = self.io.tx.send(IoCmd::WriteText {
+                    path: path.clone(),
+                    text,
+                });
+                self.report.analysis_file = Some(path);
+            }
+            Err(e) => self.note(format!("Cannot save the analysis: {e}"), true),
+        }
+    }
+
+    /// Reads the analysis file of the open source ([`IoEvent::Analysis`]).
+    pub fn load_analysis(&mut self) {
+        match self.analysis_path() {
+            Some(path) => {
+                let _ = self.io.tx.send(IoCmd::ReadAnalysis {
+                    path,
+                    optional: false,
+                });
+            }
+            None => self.note("There is no analysis file for this source.", true),
+        }
+    }
+
+    /// Puts a loaded analysis file into the loop states.
+    fn apply_analysis(&mut self, path: PathBuf, file: AnalysisFile) {
+        let Some(loops) = self.info().map(|i| i.loops.clone()) else {
+            return;
+        };
+        let mut n = 0;
+        for (id, la) in &file.loops {
+            if let Some(cfg) = loops.iter().find(|l| &l.id.0 == id) {
+                crate::saved::restore(self.state_of(cfg), la);
+                n += 1;
+            }
+        }
+        self.report.analysis_file = Some(path.clone());
+        self.note(
+            format!(
+                "Loaded the analysis of {n} loop{} from {}",
+                if n == 1 { "" } else { "s" },
+                path.display()
+            ),
+            false,
+        );
+    }
+
+    /// Builds the report of the selected loop and has the I/O worker write
+    /// it.
+    pub fn request_report(&mut self) {
+        let Some(info) = self.info().cloned() else {
+            return;
+        };
+        let Some(cfg) = self.selected_config().cloned() else {
+            self.note("Select a loop first.", true);
+            return;
+        };
+        let Some(data_dir) = self.settings.effective_data_dir() else {
+            self.note("No data folder: set one in Settings.", true);
+            return;
+        };
+        let Some((a, b)) = self.store.span() else {
+            self.note("No data yet.", true);
+            return;
+        };
+        let meta = Meta {
+            title: format!("Loop tuning report: {}", cfg.id),
+            engineer: self.engineer_name(),
+            generated: utc_text(SystemTime::now()),
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            exe_sha256: None,
+            source: format!(
+                "{} ({})",
+                info.name,
+                match info.kind {
+                    SourceKind::Sim => "simulation",
+                    SourceKind::Replay => "recorded session",
+                    SourceKind::Live => "live controller",
+                }
+            ),
+        };
+        let health = self.health.loop_health(&cfg.id).cloned().map(|h| {
+            let window = self.health.result.as_ref().map_or_else(String::new, |r| {
+                format!("{:.0} s to {:.0} s of source time", r.range.0, r.range.1)
+            });
+            (h, window)
+        });
+        let tune_job = self.tune_job(&cfg, 0);
+        let selection = self.trend.selection();
+        let xlsx = self.report.xlsx;
+        let st = self.state_of(&cfg).clone();
+        let (t0, t1) = match &st.before {
+            Some(bf) => (bf.window.0.max(a), b),
+            None => selection.or(st.window).unwrap_or((a, b)),
+        };
+        let Some(w) = self.loop_window(&cfg, t0, t1) else {
+            self.note("This loop has no PV and CV data.", true);
+            return;
+        };
+        let mut test = vec![
+            ReportRow::new("Window", format!("{t0:.0} s to {t1:.0} s")),
+            ReportRow::new("Samples", w.t.len().to_string()),
+        ];
+        if let Some((t, d)) = &st.step_at {
+            test.push(ReportRow::new("Step test", format!("at {t:.0} s: {d}")));
+        }
+        let model = st
+            .ident
+            .as_ref()
+            .map(|m| ((**m).clone(), st.fit.min(m.fits.len().saturating_sub(1))));
+        let stamp = format_utc(SystemTime::now())
+            .replace([':', '-'], "")
+            .replace('.', "_");
+        let job = ReportJob {
+            dir: data_dir.join("reports"),
+            base: format!("{}_{stamp}", cfg.id),
+            xlsx,
+            meta,
+            identity: Some(info.identity.clone()),
+            config: cfg,
+            health,
+            test,
+            model,
+            tune: st.tune.map(|t| *t),
+            tune_job,
+            before: st.before,
+            applied: st.applied,
+            verify: st.verify.map(|v| *v),
+            notes: st.notes,
+            data: ReportData {
+                t: w.t,
+                sp: w.sp,
+                pv: w.pv,
+                cv: w.cv,
+                mode: w.mode,
+            },
+        };
+        self.report.pending = true;
+        self.report.error = None;
+        let _ = self.io.tx.send(IoCmd::Report {
+            job: Box::new(job),
+            audit: Some(data_dir.join("audit.jsonl")),
         });
     }
 
@@ -1105,6 +1554,25 @@ impl App {
                         b.spool_rows = Some(rows);
                     }
                 }
+                IoEvent::Report(r) => {
+                    self.report.pending = false;
+                    match r {
+                        Ok(out) => {
+                            self.note(format!("Report written: {}", out.html.display()), false);
+                            self.report.last = Some(*out);
+                            self.report.error = None;
+                        }
+                        Err(e) => {
+                            self.note(format!("Report failed: {e}"), true);
+                            self.report.error = Some(e);
+                        }
+                    }
+                }
+                IoEvent::Analysis { path, file } => match file {
+                    Ok(Some(f)) => self.apply_analysis(path, *f),
+                    Ok(None) => {}
+                    Err(e) => self.note(e, true),
+                },
                 IoEvent::Error(e) => self.note(e, true),
             }
         }
@@ -1134,7 +1602,20 @@ impl App {
                     self.settings.buffer_hours,
                 );
                 let n = info.loops.len();
+                // A recording may have an analysis file next to it.
+                let sibling = match &a.spec {
+                    SourceSpec::Session(p) | SourceSpec::Simple { path: p, .. } => {
+                        Some(analysis_file::path_for(p))
+                    }
+                    _ => None,
+                };
                 a.info = Some(*info);
+                if let Some(path) = sibling {
+                    let _ = self.io.tx.send(IoCmd::ReadAnalysis {
+                        path,
+                        optional: true,
+                    });
+                }
                 self.store = store;
                 self.selected = (n > 0).then_some(0);
                 // A source with several loops opens on the overview.
@@ -1195,12 +1676,8 @@ impl App {
                     self.markers.push_back((id, e));
                 }
             }
-            WorkerEvent::Config(c) => {
-                if let Some(info) = a.info.as_mut()
-                    && let Some(slot) = info.loops.iter_mut().find(|l| l.id == c.id)
-                {
-                    *slot = *c;
-                }
+            WorkerEvent::Config { config, at } => {
+                self.on_config(*config, at);
             }
         }
     }
@@ -1258,6 +1735,34 @@ impl App {
                     Err(e) => self.health.error = Some(e),
                 }
             }
+            AnalysisEvent::Verify(r) => {
+                let (id, res) = match r {
+                    Ok(v) => (v.id, Ok(v)),
+                    Err((id, e)) => (id, Err(e)),
+                };
+                let Some(st) = self
+                    .loops
+                    .values_mut()
+                    .find(|s| s.verify_pending.is_some_and(|(p, _)| p == id))
+                else {
+                    return;
+                };
+                st.verify_pending = None;
+                match res {
+                    Ok(v) => {
+                        st.verify = Some(v);
+                        st.verify_error = None;
+                    }
+                    Err(e) => st.verify_error = Some(e),
+                }
+                if self.demo == Some(DemoStep::WaitVerify) {
+                    self.tab = self.start_tab;
+                    self.demo = Some(DemoStep::Done);
+                    if self.start_tab == Tab::Report {
+                        self.request_report();
+                    }
+                }
+            }
             AnalysisEvent::Tune(r) => {
                 let (id, res) = match r {
                     Ok(t) => (t.id, Ok(t)),
@@ -1275,8 +1780,17 @@ impl App {
                     Err(e) => st.tune_error = Some(e),
                 }
                 if self.demo == Some(DemoStep::WaitTune) {
-                    self.tab = self.start_tab;
-                    self.demo = Some(DemoStep::Done);
+                    if matches!(self.start_tab, Tab::Verify | Tab::Report) {
+                        // Store the proposal, then run past the gain change and
+                        // the second setpoint step.
+                        self.record_before();
+                        self.request_health();
+                        self.command(WorkerCmd::FastForward(Seconds::new(1700.0)));
+                        self.demo = Some(DemoStep::WaitChange);
+                    } else {
+                        self.tab = self.start_tab;
+                        self.demo = Some(DemoStep::Done);
+                    }
                 }
             }
         }
@@ -1337,6 +1851,8 @@ impl App {
             (Key::Num3, Tab::Tune),
             (Key::Num4, Tab::Health),
             (Key::Num5, Tab::Test),
+            (Key::Num6, Tab::Verify),
+            (Key::Num7, Tab::Report),
         ] {
             if pressed(Modifiers::NONE, k) {
                 self.tab = t;
@@ -1402,6 +1918,9 @@ impl App {
     fn demo_seconds(&self) -> f64 {
         if matches!(self.start_tab, Tab::Health | Tab::Test) {
             7200.0
+        } else if matches!(self.start_tab, Tab::Verify | Tab::Report) {
+            // The `retune` scenario: two setpoint steps before the change.
+            2300.0
         } else {
             150.0
         }
@@ -1442,7 +1961,29 @@ impl App {
                     self.demo = Some(DemoStep::WaitModel);
                 }
             }
-            DemoStep::WaitModel | DemoStep::WaitTune | DemoStep::Done => {}
+            DemoStep::WaitChange => {
+                // The run-on has reached its end: the play state alone is stale
+                // for a frame after the command.
+                let target = self
+                    .selected_config()
+                    .and_then(|c| self.loops.get(&c.id))
+                    .and_then(|s| s.before.as_ref())
+                    .map_or(f64::INFINITY, |b| b.at + 1690.0);
+                let ff_done = self.store.span().is_some_and(|(_, b)| b >= target);
+                let applied = self
+                    .selected_config()
+                    .and_then(|c| self.loops.get(&c.id))
+                    .is_some_and(|s| s.applied.is_some());
+                if applied && ff_done {
+                    self.request_verify();
+                    self.demo = Some(DemoStep::WaitVerify);
+                } else if ff_done {
+                    self.note("Demo: the gains did not change in this scenario.", true);
+                    self.tab = self.start_tab;
+                    self.demo = Some(DemoStep::Done);
+                }
+            }
+            DemoStep::WaitModel | DemoStep::WaitTune | DemoStep::WaitVerify | DemoStep::Done => {}
         }
     }
 

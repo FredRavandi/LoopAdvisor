@@ -31,6 +31,7 @@ pub fn banner(ui: &mut egui::Ui) {
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     banner(ui);
+    super::help::show(ui, super::help::Topic::Tune);
     let Some(cfg) = app.selected_config().cloned() else {
         ui.label("Open a source and select a loop first.");
         return;
@@ -229,8 +230,38 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.separator();
     let result = st.tune.clone();
+    let recorded_at = st.before.as_ref().map(|b| b.at);
     if changed || need_first {
         app.request_tune();
+    }
+    let mut record = false;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                result.is_some() && !pending,
+                egui::Button::new("Record before change"),
+            )
+            .on_hover_text(
+                "Store the model, this proposal, the controller's current gains and the data so \
+                 far. After you apply gains in Studio 5000, the Verify tab compares the real \
+                 response with the prediction.",
+            )
+            .clicked()
+        {
+            record = true;
+        }
+        if let Some(t) = recorded_at {
+            ui.label(
+                RichText::new(format!(
+                    "Recorded at {}: see the Verify tab.",
+                    crate::plot::hms(t)
+                ))
+                .weak(),
+            );
+        }
+    });
+    if record {
+        app.record_before();
     }
     let Some(r) = result else {
         if pending {

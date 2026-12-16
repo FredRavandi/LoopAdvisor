@@ -18,6 +18,7 @@ mod files;
 mod io;
 mod live;
 mod plot;
+mod saved;
 mod settings;
 mod store;
 mod ui;
@@ -127,7 +128,8 @@ fn main() -> ExitCode {
     let log_path = settings
         .effective_data_dir()
         .map(|d| d.join("logs").join("loopadvisor.log"));
-    let (io, io_thread) = match io::spawn(settings_path, log_path, wake.clone()) {
+    let audit_path = settings.effective_data_dir().map(|d| d.join("audit.jsonl"));
+    let (io, io_thread) = match io::spawn(settings_path, log_path, audit_path, wake.clone()) {
         Ok(x) => x,
         Err(e) => {
             tell(&format!("loopadvisor: {e}"), true);

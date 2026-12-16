@@ -26,8 +26,8 @@
 use crate::scenario::{SimEvent, SimScenario};
 use crate::source::{ReadOnlySource, SourceError};
 use lt_core::config::{
-    ConnectionStatus, ControllerIdentity, EquationForm, LoopConfig, LoopId, LoopLink, LoopMode,
-    LoopSummary, Provenance, Sample, SignalId, SignalKind,
+    ConnectionStatus, ControllerIdentity, ControllerSnapshot, EquationForm, LoopConfig, LoopId,
+    LoopLink, LoopMode, LoopSummary, Provenance, Sample, SignalId, SignalKind,
 };
 use lt_core::units::{Eu, Percent, Seconds};
 use lt_sim::controller::Controller;
@@ -56,6 +56,11 @@ struct SimLoop {
     /// Lag state of each coupling.
     coupling: Vec<f64>,
     y0: f64,
+    /// The controller's configuration as the engineer last left it.
+    snapshot: ControllerSnapshot,
+    /// The controller was rebuilt (new gains) and starts from the live
+    /// signals at the next update.
+    restart: bool,
 }
 
 /// The last requested signal list and, for each signal, (loop index, kind).
@@ -123,6 +128,8 @@ impl SimSource {
                 valve,
                 coupling: vec![0.0; spec.couplings.len()],
                 y0,
+                snapshot: spec.controller,
+                restart: false,
                 process,
                 controller,
                 measurement,
@@ -191,7 +198,7 @@ impl SimSource {
             kind: spec.instruction,
             pv_span: spec.pv_span,
             cv_span: spec.cv_span,
-            form: match spec.controller.gains.form() {
+            form: match self.loops[i].snapshot.gains.form() {
                 EquationForm::Dependent => EquationForm::Dependent,
                 EquationForm::Independent => EquationForm::Independent,
             },
@@ -203,7 +210,7 @@ impl SimSource {
                 verified: true,
                 source: format!("simulation scenario '{}'", self.scenario.name),
             },
-            controller: Some(spec.controller),
+            controller: Some(self.loops[i].snapshot),
             links: spec
                 .sp_from
                 .map(|j| vec![LoopLink::cascade_outer(self.scenario.loops[j].id.clone())])
@@ -264,6 +271,21 @@ impl SimSource {
                         l.manual = manual;
                     }
                     SimEvent::Output { cv, .. } => l.manual_cv = cv.get(),
+                    SimEvent::Gains { gains, .. } => {
+                        l.snapshot.gains = gains;
+                        // A snapshot that built before builds again; if it
+                        // cannot, the old controller keeps running.
+                        if let Ok(c) = emulator(
+                            spec.instruction,
+                            &l.snapshot,
+                            spec.action,
+                            self.scenario.dt,
+                            Percent::new(l.cv),
+                        ) {
+                            l.controller = c;
+                            l.restart = true;
+                        }
+                    }
                 }
                 l.next_event += 1;
             }
@@ -282,6 +304,10 @@ impl SimSource {
                 measured
             };
             let sp_pct = spec.pv_span.to_percent(sp).get();
+            if l.restart {
+                l.controller.initialise(sp_pct, pv_pct, l.cv);
+                l.restart = false;
+            }
             l.cv = if l.manual {
                 let cv = l
                     .manual_cv
@@ -411,6 +437,7 @@ impl ReadOnlySource for SimSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lt_core::config::InstructionGains;
     use lt_core::units::PercentPerPercent;
     use lt_sim::closed_loop::{Scenario, simulate};
     use lt_sim::measurement::MeasurementConfig;
@@ -524,6 +551,41 @@ mod tests {
             assert!((run.cv[k] - cv[k]).abs() < 1e-9, "cv at {k}");
         }
         let _ = PercentPerPercent::new(0.0);
+    }
+
+    #[test]
+    fn gains_event_changes_the_config_and_restarts_bumplessly() {
+        let mut sc = SimScenario::by_name("retune").unwrap();
+        sc.loops[0].measurement = MeasurementConfig::ideal();
+        let id = sc.loops[0].id.clone();
+        let before = sc.loops[0].controller.gains;
+        let mut src = SimSource::deterministic(sc.clone()).unwrap();
+        let sig = signals(&id);
+        // The step at 1500 s has settled by 2400 s; the event is at 2400 s.
+        let k_event = (2400.0 / sc.dt.get()) as usize;
+        assert_eq!(
+            src.read_loop_config(&id).unwrap().controller.unwrap().gains,
+            before
+        );
+        let samples: Vec<Sample> = (0..k_event + 200)
+            .map(|_| src.read_samples(&sig).unwrap())
+            .collect();
+        let after = src.read_loop_config(&id).unwrap().controller.unwrap().gains;
+        assert_ne!(after, before);
+        match after {
+            InstructionGains::PidIndependent { .. }
+            | InstructionGains::VelocityIndependent { .. } => {}
+            g => panic!("form changed: {g:?}"),
+        }
+        let cv = series(&samples, "FIC112", SignalKind::Cv);
+        let worst = cv[k_event - 5..k_event + 20]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            worst < 0.05,
+            "output jumped by {worst} % at the gain change"
+        );
     }
 
     #[test]

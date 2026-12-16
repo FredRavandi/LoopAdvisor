@@ -15,8 +15,9 @@ Early development. In place:
 - M2: the desktop application on simulations and recorded data, with Trend, Model and Tune screens.
 - M3: live read-only connection to one controller through the CIP allowlist proxy, loop discovery, tag maps, live trends with event markers, and a minimal audit log.
 - M4: loop-health diagnostics (data quality, mode, saturation, oscillation and its source, stiction, noise, performance, valve travel, configuration, cascade, interaction), a health score and ranking, the Health and Test tabs, and `loopadvisor-cli diagnose`.
+- M5: verification after a change (the real response against the prediction, and loop KPIs before and after), MOC reports as one self-contained HTML file with the data as CSV and an optional XLSX workbook, an append-only audit log with the SHA-256 of the program and of every file written, analysis files that reopen with a session, short built-in help on every tab, `loopadvisor-cli report` and `cargo xtask release` (unsigned; the SHA-256 is published beside the download).
 
-Verification and reports (M5) do not exist yet. The live connection has been tested against libplctag's test server only; testing against Logix Echo and real controllers is in progress.
+The live connection has been tested against libplctag's test server only; testing against Logix Echo and real controllers is in progress.
 
 ## Read-only guarantee
 

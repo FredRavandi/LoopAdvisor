@@ -4,10 +4,11 @@
 //! controller as CSV on standard output; `discover` lists the loops of a
 //! controller; `check-emulator` compares a recorded CV with the instruction
 //! emulator; `diagnose` runs the loop-health checks on a scenario or a
-//! session; `scenarios` lists the built-in simulation scenarios. Live
+//! session; `report` writes the MOC report for one loop; `scenarios` lists the built-in simulation scenarios. Live
 //! access is read-only and goes through the CIP allowlist proxy.
 
 mod diagnose;
+mod report;
 
 use anyhow::{Context, Result, anyhow, bail};
 use lt_comms::cip::{CipPath, MAX_REQUESTS_PER_S, PlcFamily, TagMapFile};
@@ -32,6 +33,8 @@ USAGE:
     loopadvisor-cli check-emulator --session SESSION.csv [--loop ID] [--tolerance PCT]
     loopadvisor-cli diagnose (--scenario NAME | --scenario-file FILE.toml | --session SESSION.csv)
                     [--seconds N] [--loop ID] [--json]
+    loopadvisor-cli report (--scenario NAME | --scenario-file FILE.toml | --session SESSION.csv)
+                    --out DIR [--seconds N] [--loop ID] [--engineer NAME] [--xlsx]
     loopadvisor-cli scenarios
     loopadvisor-cli --help | --version
 
@@ -48,6 +51,12 @@ LOOPS (stream --source cip; one of):
     --tags KIND:TAG,...       KIND is pid, pide, ppid or p_pide
     --map FILE.toml           a tag-map file
     --discover                every loop that discovery finds
+
+report records one loop (the first unless --loop), identifies a model from the data
+before any gain change, tunes, detects a gain change from the configuration
+reads, verifies the response to the first setpoint step after it and writes
+ID-report.html, ID-report.csv and, with --xlsx, ID-report.xlsx into DIR. Try
+--scenario retune --seconds 4800.
 
 diagnose runs a scenario for --seconds (default 3600) of simulated time and
 uses its true process models; a session uses no model unless identified.
@@ -193,6 +202,14 @@ enum Command {
         loop_id: Option<String>,
         tolerance: f64,
     },
+    Report {
+        input: DiagInput,
+        seconds: f64,
+        loop_id: Option<String>,
+        out: String,
+        engineer: Option<String>,
+        xlsx: bool,
+    },
     Diagnose {
         input: DiagInput,
         seconds: f64,
@@ -217,7 +234,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "-h" | "--help" | "help" => return Ok(Command::Help),
         "-V" | "--version" => return Ok(Command::Version),
         "scenarios" => return Ok(Command::Scenarios),
-        "stream" | "discover" | "check-emulator" | "diagnose" => {}
+        "stream" | "discover" | "check-emulator" | "diagnose" | "report" => {}
         other => bail!("unknown command '{other}'\n\n{USAGE}"),
     }
     let (mut source, mut scenario, mut scenario_file, mut seconds, mut file) =
@@ -227,6 +244,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         ..Conn::default()
     };
     let (mut session, mut loop_id, mut tolerance, mut json) = (None, None, 1.0, false);
+    let (mut out, mut engineer, mut xlsx) = (None, None, false);
     while let Some(flag) = it.next() {
         let mut value = || {
             it.next()
@@ -273,6 +291,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
             "--discover" => conn.discover = true,
             "--session" => session = Some(value()?),
             "--json" => json = true,
+            "--out" => out = Some(value()?),
+            "--engineer" => engineer = Some(value()?),
+            "--xlsx" => xlsx = true,
             "--loop" => loop_id = Some(value()?),
             "--tolerance" => {
                 let v = value()?;
@@ -286,6 +307,22 @@ fn parse_args(args: &[String]) -> Result<Command> {
             }
             other => bail!("unknown option '{other}'\n\n{USAGE}"),
         }
+    }
+    if first == "report" {
+        let input = match (scenario, scenario_file, session) {
+            (Some(s), None, None) => DiagInput::Scenario(s),
+            (None, Some(f), None) => DiagInput::ScenarioFile(f),
+            (None, None, Some(f)) => DiagInput::Session(f),
+            _ => bail!("report needs exactly one of --scenario, --scenario-file or --session"),
+        };
+        return Ok(Command::Report {
+            input,
+            seconds: seconds.unwrap_or(3600.0),
+            loop_id,
+            out: out.ok_or_else(|| anyhow!("report needs --out DIR"))?,
+            engineer,
+            xlsx,
+        });
     }
     if first == "diagnose" {
         let input = match (scenario, scenario_file, session) {
@@ -657,6 +694,49 @@ fn run(args: &[String]) -> Result<()> {
         Command::StreamReplay { file } => stream_replay(&file)?,
         Command::StreamCip { conn, seconds } => stream_cip(&conn, seconds)?,
         Command::Discover { conn } => discover(&conn)?,
+        Command::Report {
+            input,
+            seconds,
+            loop_id,
+            out,
+            engineer,
+            xlsx,
+        } => {
+            let (src, text): (Box<dyn ReadOnlySource>, String) = match input {
+                DiagInput::Scenario(n) => {
+                    let sc = SimScenario::by_name(&n)?;
+                    (
+                        Box::new(SimSource::deterministic(sc)?),
+                        format!("simulation scenario \x27{n}\x27"),
+                    )
+                }
+                DiagInput::ScenarioFile(f) => {
+                    let text = std::fs::read_to_string(&f)
+                        .with_context(|| format!("cannot read scenario file {f}"))?;
+                    let name = std::path::Path::new(&f)
+                        .file_stem()
+                        .map_or_else(|| "scenario".into(), |s| s.to_string_lossy().into_owned());
+                    let sc = SimScenario::from_toml(&text, &f, &name)?;
+                    (
+                        Box::new(SimSource::deterministic(sc)?),
+                        format!("simulation scenario file {f}"),
+                    )
+                }
+                DiagInput::Session(f) => (
+                    Box::new(ReplaySource::open_session(&f)?),
+                    format!("recorded session {f}"),
+                ),
+            };
+            let o = report::Options {
+                source_text: text,
+                seconds,
+                loop_id,
+                out: out.into(),
+                engineer,
+                xlsx,
+            };
+            print!("{}", report::run(src, &o)?);
+        }
         Command::Diagnose {
             input,
             seconds,
@@ -710,6 +790,26 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn parses_report() {
+        assert_eq!(
+            parse_args(&args(
+                "report --scenario retune --out o --xlsx --engineer Fred"
+            ))
+            .unwrap(),
+            Command::Report {
+                input: DiagInput::Scenario("retune".into()),
+                seconds: 3600.0,
+                loop_id: None,
+                out: "o".into(),
+                engineer: Some("Fred".into()),
+                xlsx: true,
+            }
+        );
+        assert!(parse_args(&args("report --scenario retune")).is_err());
+        assert!(parse_args(&args("report --out o")).is_err());
     }
 
     #[test]
