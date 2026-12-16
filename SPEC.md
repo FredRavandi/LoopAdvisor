@@ -391,6 +391,7 @@ Validate the defaults in M1 against simulation and the robustness limits in §13
   - **Tune:** rule selector, Slow/Medium/Fast presets plus slider, current vs proposed table in exact Logix fields, simulated SP and load responses, metrics, robustness envelope, and a "Why?" panel with the formula and reference for each number.
   - **Verify:** predicted vs actual response and verdict.
   - **Report:** preview and export.
+  - **Help (M7):** all help text, with screenshots and click paths. It replaces the explanatory text on the other tabs. Where it sits (a tab in the row, or a button and F1) is decided in the M7 plan.
 - Dark and light themes, high-DPI support, keyboard shortcuts, and a toggle between EU and % units.
 - The advisory disclaimer is visible on Tune, Verify and Report.
 - `loopadvisor-cli` provides headless replay, batch diagnostics and report generation, for CI and offline studies.
@@ -456,7 +457,12 @@ Stop at the end of each milestone and report (`CLAUDE.md` §7).
 - Acceptance: end-to-end run on a simulation scenario produces a complete report; the signed executable runs as a standard user on a clean Windows VM.
 
 **M6 — Later**
-- OPC UA source, PLC buffer AOI (`.L5X`), verified P_PIDE maps, feedforward advisor. (PPID moved to M1/M3 on 2026-12-15.)
+- OPC UA source, PLC buffer AOI (`.L5X`), verified P_PIDE maps, feedforward advisor. (PPID moved to M1/M3 on 2026-12-15.) These are independent items with different blockers: see `plans/M6-plan.md`.
+
+**M7 — Help tab** (added 2026-12-17)
+- A Help tab that anyone using the app can read: what the app does, the steps to follow, screenshots and click paths. All help text moves there and is removed from the other tabs. The safety statements that CLAUDE.md §1.3 requires on every screen stay where they are.
+- One Markdown source feeds both the in-app Help and the user guide.
+- Acceptance: every tab has a Help section reachable from the tab; screenshots are generated from the application by a `cargo xtask` step; no working tab carries more than a one-line prompt of explanatory text.
 
 ---
 
