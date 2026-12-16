@@ -31,8 +31,17 @@ jobs:
         with:
           tool: cargo-deny,cargo-audit
 
-      # fmt, clippy, tests, cargo deny, cargo audit, check-readonly and the
-      # cargo-deny ban fixture, in that order (CLAUDE.md §4).
+      # plctag-sys builds libplctag with CMake and generates its bindings
+      # with bindgen, which needs libclang. Both runner images ship CMake and
+      # LLVM; on Windows, point bindgen at LLVM explicitly.
+      - name: Point bindgen at libclang (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "LIBCLANG_PATH=C:/Program Files/LLVM/bin" >> "$GITHUB_ENV"
+
+      # ab_server (the libplctag test server), fmt, clippy, tests, cargo
+      # deny, cargo audit, check-readonly, check-unsafe, the cargo-deny ban
+      # fixture and the UI non-blocking check, in that order (CLAUDE.md §4).
       - name: All checks
         run: cargo xtask ci
 

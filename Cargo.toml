@@ -23,6 +23,7 @@ proptest = "1"
 lt-ident = { path = "crates/lt-ident" }
 lt-tuning = { path = "crates/lt-tuning" }
 lt-report = { path = "crates/lt-report" }
+lt-diag = { path = "crates/lt-diag" }
 toml = "1.2"
 crossbeam-channel = "0.5"
 tracing = "0.1"

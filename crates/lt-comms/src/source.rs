@@ -41,6 +41,14 @@ pub enum SourceError {
     /// A configuration or model was invalid.
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+    /// Communication with the controller failed; the source backs off and
+    /// retries.
+    #[error("communication: {0}")]
+    Comms(String),
+    /// The CIP allowlist proxy refused a request and closed the session.
+    /// The source stays closed.
+    #[error("CIP proxy alarm: {}", .0.reason)]
+    ProxyAlarm(Box<lt_core::events::ProxyAlarm>),
 }
 
 /// A source of loop data that can only be read.
@@ -62,6 +70,13 @@ pub trait ReadOnlySource: Send {
 
     /// Current connection status.
     fn status(&self) -> ConnectionStatus;
+
+    /// Local statistics of a live source (request rate, round-trip time,
+    /// tags that failed). Reading them sends nothing. Other sources return
+    /// `None`.
+    fn diagnostics(&self) -> Option<lt_core::config::SourceDiagnostics> {
+        None
+    }
 
     /// First and last sample time of a recorded source, for a seek bar.
     /// Live and simulated sources have no fixed range and return `None`.

@@ -6,7 +6,8 @@
 //!
 //! Sim and replay sources never lose data: when the UI channel is full the
 //! worker waits (back-pressure) instead of dropping, while still obeying
-//! Stop. A live source (M3) would drop and count instead.
+//! Stop. A live controller source ([`crate::live`]) polls on its own clock
+//! and drops and counts rows the UI cannot take; the spool still gets them.
 
 use crate::io::IoCmd;
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, bounded};
@@ -43,6 +44,8 @@ pub enum SourceSpec {
         /// Configuration entered by the user.
         config: Box<LoopConfig>,
     },
+    /// A live controller, read through the CIP allowlist proxy.
+    Controller(crate::live::LiveSpec),
 }
 
 impl SourceSpec {
@@ -52,6 +55,7 @@ impl SourceSpec {
             SourceSpec::Scenario(n) => format!("scenario '{n}'"),
             SourceSpec::ScenarioFile(p) | SourceSpec::Session(p) => p.display().to_string(),
             SourceSpec::Simple { path, .. } => path.display().to_string(),
+            SourceSpec::Controller(c) => c.label(),
         }
     }
 }
@@ -101,6 +105,8 @@ pub enum SourceKind {
     Sim,
     /// Recorded session or historian CSV.
     Replay,
+    /// Live controller.
+    Live,
 }
 
 /// Everything the UI needs to know about an opened source.
@@ -159,6 +165,15 @@ pub enum WorkerEvent {
     Finished,
     /// The source failed; the worker has stopped.
     Failed(String),
+    /// Live source: connection state and counters.
+    Live(Box<crate::live::LiveStatus>),
+    /// Live source: the CIP proxy refused a request. The connection is
+    /// closed and does not reopen by itself.
+    Alarm(Box<lt_core::events::ProxyAlarm>),
+    /// Live source: detected events, per loop.
+    Markers(Vec<(LoopId, lt_diag::Event)>),
+    /// Live source: a loop's configuration changed.
+    Config(Box<LoopConfig>),
 }
 
 /// The UI's side of a worker.
@@ -200,11 +215,13 @@ const BATCH_TIME: Duration = Duration::from_millis(20);
 const MAX_WAIT: Duration = Duration::from_millis(250);
 
 /// Starts a worker thread for `spec`. `spool_dir`, if given, receives a
-/// session spool of a simulated source through `io`.
+/// session spool of a simulated or live source through `io`. A live source
+/// appends to the audit log at `audit`.
 pub fn spawn(
     spec: SourceSpec,
     io: Sender<IoCmd>,
     spool_dir: Option<PathBuf>,
+    audit: Option<PathBuf>,
     wake: Wake,
 ) -> Result<WorkerHandle, String> {
     let (cmd_tx, cmd_rx) = bounded::<WorkerCmd>(256);
@@ -219,7 +236,10 @@ pub fn spawn(
                 wake,
                 spool: None,
             };
-            let result = w.run(spec, spool_dir);
+            let result = match spec {
+                SourceSpec::Controller(live) => w.run_live(live, spool_dir, audit),
+                other => w.run(other, spool_dir),
+            };
             if let Some(id) = w.spool {
                 let _ = w.io.send(IoCmd::SpoolStop(id));
             }
@@ -316,20 +336,20 @@ impl Pacer {
     }
 }
 
-struct Worker {
-    cmd: Receiver<WorkerCmd>,
-    ev: Sender<WorkerEvent>,
-    io: Sender<IoCmd>,
-    wake: Wake,
-    spool: Option<u64>,
+pub(crate) struct Worker {
+    pub(crate) cmd: Receiver<WorkerCmd>,
+    pub(crate) ev: Sender<WorkerEvent>,
+    pub(crate) io: Sender<IoCmd>,
+    pub(crate) wake: Wake,
+    pub(crate) spool: Option<u64>,
 }
 
-enum Flow {
+pub(crate) enum Flow {
     Continue,
     Stop,
 }
 
-fn default_config(id: &LoopId, period: Seconds) -> LoopConfig {
+pub(crate) fn default_config(id: &LoopId, period: Seconds) -> LoopConfig {
     LoopConfig {
         id: id.clone(),
         kind: LoopKind::Custom,
@@ -366,7 +386,7 @@ fn median_period(src: &mut dyn ReadOnlySource, columns: &[SignalId]) -> Seconds 
 }
 
 impl Worker {
-    fn send(&self, e: WorkerEvent) -> Flow {
+    pub(crate) fn send(&self, e: WorkerEvent) -> Flow {
         let mut e = e;
         loop {
             match self.ev.send_timeout(e, Duration::from_millis(50)) {
@@ -465,7 +485,7 @@ impl Worker {
                 .first()
                 .and_then(|s| src.read_loop_config(&s.id).ok())
                 .map_or(Seconds::new(1.0), |c| c.update_period),
-            SourceKind::Replay => median_period(src.as_mut(), &columns),
+            SourceKind::Replay | SourceKind::Live => median_period(src.as_mut(), &columns),
         };
         let mut warnings = Vec::new();
         let mut loops = Vec::new();
@@ -757,7 +777,14 @@ mod tests {
     #[test]
     fn fast_forward_delivers_every_sample_in_order() {
         let (io_tx, _io_rx) = crossbeam_channel::unbounded();
-        let h = spawn(SourceSpec::Scenario("cascade".into()), io_tx, None, noop()).unwrap();
+        let h = spawn(
+            SourceSpec::Scenario("cascade".into()),
+            io_tx,
+            None,
+            None,
+            noop(),
+        )
+        .unwrap();
         h.cmd
             .send(WorkerCmd::FastForward(Seconds::new(600.0)))
             .unwrap();
@@ -783,7 +810,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/replay/basic.csv");
         let (io_tx, _io_rx) = crossbeam_channel::unbounded();
-        let h = spawn(SourceSpec::Session(path), io_tx, None, noop()).unwrap();
+        let h = spawn(SourceSpec::Session(path), io_tx, None, None, noop()).unwrap();
         h.cmd.send(WorkerCmd::Pause).unwrap();
         let (info, _, _) = collect(&h, |i, _| i.is_some());
         let info = info.unwrap();

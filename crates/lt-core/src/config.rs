@@ -420,6 +420,26 @@ impl Sample {
     }
 }
 
+/// Local statistics of a live source, for the status bar. Reading them
+/// sends nothing anywhere.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SourceDiagnostics {
+    /// CIP requests per second over the last few seconds.
+    pub requests_per_s: f64,
+    /// The configured request-rate cap.
+    pub request_cap_per_s: f64,
+    /// Requests forwarded by the proxy since the start.
+    pub requests_allowed: u64,
+    /// Requests denied by the proxy since the start.
+    pub requests_denied: u64,
+    /// Last read round-trip time, seconds.
+    pub rtt_s: Option<f64>,
+    /// Time requests were held back by the rate cap, seconds.
+    pub throttled_s: f64,
+    /// Tags that failed to read, with the reason.
+    pub bad_tags: Vec<(String, String)>,
+}
+
 /// Connection state of a source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -435,6 +455,9 @@ pub enum ConnectionStatus {
         /// Number of consecutive failures.
         failures: u32,
     },
+    /// The CIP allowlist proxy refused a request and closed the session.
+    /// The source stays closed; the user must acknowledge and reconnect.
+    Alarm(crate::events::ProxyAlarm),
 }
 
 #[cfg(test)]

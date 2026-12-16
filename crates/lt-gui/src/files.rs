@@ -17,6 +17,8 @@ pub enum Pick {
     Simple,
     /// A folder for data.
     DataDir,
+    /// A tag-map TOML for the Connect dialog.
+    TagMap,
 }
 
 /// What a file turned out to be.
@@ -30,6 +32,8 @@ pub enum Detected {
     Simple(PathBuf, Vec<String>),
     /// A folder chosen for data.
     DataDir(PathBuf),
+    /// A tag-map file chosen in the Connect dialog.
+    TagMap(PathBuf),
 }
 
 /// Replies to the UI.
@@ -116,6 +120,7 @@ pub fn pick_async(what: Pick, start: Option<PathBuf>, tx: Sender<FileReply>, wak
         .spawn(move || {
             let r = match dialog(what, start) {
                 Ok(Some(p)) if what == Pick::DataDir => FileReply::Detected(Detected::DataDir(p)),
+                Ok(Some(p)) if what == Pick::TagMap => FileReply::Detected(Detected::TagMap(p)),
                 Ok(Some(p)) => match (what, detect(&p)) {
                     (Pick::Simple, Ok(Detected::Session(p) | Detected::Simple(p, _))) => {
                         let h = header(&p).unwrap_or_default();
@@ -154,6 +159,10 @@ fn dialog(what: Pick, start: Option<PathBuf>) -> Result<Option<PathBuf>, String>
             .add_filter("CSV", &["csv", "txt"])
             .pick_file(),
         Pick::DataDir => d.set_title("Data folder").pick_folder(),
+        Pick::TagMap => d
+            .set_title("Tag-map file")
+            .add_filter("Tag map (TOML)", &["toml"])
+            .pick_file(),
     })
 }
 

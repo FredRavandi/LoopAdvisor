@@ -39,6 +39,35 @@ impl Default for EnvelopeSettings {
     }
 }
 
+/// A controller the user connected to. Address, path and family only;
+/// there are no credentials.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecentController {
+    /// IPv4 address, optionally with `:port`.
+    pub address: String,
+    /// CIP path, for example `1,0`.
+    pub path: String,
+    /// `ControlLogix` or `CompactLogix`.
+    pub family: String,
+    /// Poll period, ms.
+    pub poll_ms: f64,
+    /// Request-rate cap, requests per second.
+    pub max_requests_per_s: f64,
+}
+
+impl Default for RecentController {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            path: "1,0".into(),
+            family: "ControlLogix".into(),
+            poll_ms: 250.0,
+            max_requests_per_s: 20.0,
+        }
+    }
+}
+
 /// Everything the user can change that survives a restart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -61,6 +90,10 @@ pub struct Settings {
     pub settle_band_pct: f64,
     /// Robustness envelope errors.
     pub envelope: EnvelopeSettings,
+    /// Recently used controllers, newest first.
+    pub recent_controllers: Vec<RecentController>,
+    /// AOI type names that discovery treats as P_PIDE.
+    pub p_pide_types: Vec<String>,
 }
 
 impl Default for Settings {
@@ -75,6 +108,8 @@ impl Default for Settings {
             trend_window_s: 300.0,
             settle_band_pct: 2.0,
             envelope: EnvelopeSettings::default(),
+            recent_controllers: Vec::new(),
+            p_pide_types: vec!["P_PIDE".into()],
         }
     }
 }
@@ -102,6 +137,7 @@ impl Settings {
             }
         }
         self.recent.truncate(10);
+        self.recent_controllers.truncate(10);
         self
     }
 
@@ -110,6 +146,15 @@ impl Settings {
         self.recent.retain(|p| p != &path);
         self.recent.insert(0, path);
         self.recent.truncate(10);
+    }
+
+    /// Records a controller as recently used (same address and path
+    /// replace the older entry).
+    pub fn add_recent_controller(&mut self, c: RecentController) {
+        self.recent_controllers
+            .retain(|r| !(r.address == c.address && r.path == c.path));
+        self.recent_controllers.insert(0, c);
+        self.recent_controllers.truncate(10);
     }
 
     /// Folder for spools, exports and bench results.

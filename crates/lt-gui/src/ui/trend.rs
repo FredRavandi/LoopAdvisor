@@ -8,10 +8,12 @@ use crate::settings::Units;
 use crate::store::Store;
 use egui::{Color32, RichText};
 use egui_plot::{
-    AxisHints, GridInput, GridMark, HoverPosition, Legend, Line, LineStyle, Plot, Span, VLine,
+    AxisHints, GridInput, GridMark, HoverPosition, Legend, Line, LineStyle, Plot, PlotPoint, Span,
+    Text, VLine,
 };
-use lt_core::config::{LoopConfig, LoopMode, SignalKind};
+use lt_core::config::{LoopConfig, LoopId, LoopMode, SignalKind};
 use lt_core::units::Eu;
+use lt_diag::EventKind;
 use std::ops::RangeInclusive;
 
 /// One series to draw.
@@ -80,6 +82,8 @@ pub struct PaneSpec<'a> {
     pub auto_x: bool,
     /// Show the legend (the overview cells explain the colours once instead).
     pub legend: bool,
+    /// Event markers: time and short label.
+    pub markers: Vec<(f64, &'static str)>,
 }
 
 /// Draws one pane.
@@ -160,6 +164,22 @@ pub fn pane(ui: &mut egui::Ui, spec: &PaneSpec<'_>, series: Vec<Series>) -> Pane
                 line = line.style(LineStyle::dashed_dense());
             }
             p.line(line);
+        }
+        if !spec.markers.is_empty() {
+            let top = p.plot_bounds().max()[1];
+            for (x, label) in &spec.markers {
+                p.vline(
+                    VLine::new("", *x)
+                        .color(Color32::GRAY)
+                        .width(1.0)
+                        .style(LineStyle::dotted_dense()),
+                );
+                p.text(
+                    Text::new("", PlotPoint::new(*x, top), RichText::new(*label).small())
+                        .anchor(egui::Align2::LEFT_TOP)
+                        .color(Color32::GRAY),
+                );
+            }
         }
         if let Some(a) = a {
             p.vline(VLine::new("", a).color(WARN).width(1.0));
@@ -357,6 +377,62 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         app.tab = Tab::Model;
     }
     readout(app, ui);
+    events_list(app, ui);
+}
+
+/// Short marker label for an event.
+fn marker_label(k: &EventKind) -> &'static str {
+    match k {
+        EventKind::SpStep { .. } => "SP",
+        EventKind::CvStepManual { .. } => "CV",
+        EventKind::ModeChange { .. } => "mode",
+        EventKind::ConfigChange { .. } => "config",
+        EventKind::CommsGap { .. } => "gap",
+    }
+}
+
+/// Markers of one loop between `t0` and `t1`, at most 200 (the newest).
+fn markers_in(app: &App, id: &LoopId, (t0, t1): (f64, f64)) -> Vec<(f64, &'static str)> {
+    let mut m: Vec<(f64, &'static str)> = app
+        .markers
+        .iter()
+        .rev()
+        .filter(|(l, e)| l == id && (t0..=t1).contains(&e.t.get()))
+        .take(200)
+        .map(|(_, e)| (e.t.get(), marker_label(&e.kind)))
+        .collect();
+    m.reverse();
+    m
+}
+
+/// Lists the selected loop's events in the visible range.
+fn events_list(app: &App, ui: &mut egui::Ui) {
+    let (Some(cfg), Some((t0, t1))) = (app.selected_config(), app.trend.visible) else {
+        return;
+    };
+    if app.trend.overview {
+        return;
+    }
+    let events: Vec<String> = app
+        .markers
+        .iter()
+        .filter(|(l, e)| *l == cfg.id && (t0..=t1).contains(&e.t.get()))
+        .map(|(_, e)| format!("{}  {}", hms(e.t.get()), e.kind.label()))
+        .collect();
+    if events.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(format!("Events in view ({})", events.len()))
+        .id_salt("events_in_view")
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for e in events.iter().rev().take(100) {
+                        ui.label(RichText::new(e).monospace());
+                    }
+                });
+        });
 }
 
 fn readout(app: &App, ui: &mut egui::Ui) {
@@ -498,6 +574,7 @@ fn single(app: &mut App, ui: &mut egui::Ui) {
     let mode_h = if mode_series.is_some() { 80.0 } else { 0.0 };
     let main_h = ((h - mode_h) * 0.62).max(120.0);
     let cv_h = (h - mode_h - main_h - 8.0).max(90.0);
+    let markers = markers_in(app, &cfg.id, data);
     let spec = |id, height, x_axis, mode_axis| PaneSpec {
         id,
         height,
@@ -509,8 +586,11 @@ fn single(app: &mut App, ui: &mut egui::Ui) {
         interactive: true,
         auto_x: false,
         legend: true,
+        markers: Vec::new(),
     };
-    let o1 = pane(ui, &spec("pv_pane", main_h, false, false), pv_series);
+    let mut pv_spec = spec("pv_pane", main_h, false, false);
+    pv_spec.markers = markers;
+    let o1 = pane(ui, &pv_spec, pv_series);
     let o2 = pane(
         ui,
         &spec("cv_pane", cv_h, mode_series.is_none(), false),
@@ -610,6 +690,7 @@ fn overview(app: &mut App, ui: &mut egui::Ui) {
                                 interactive: false,
                                 auto_x: false,
                                 legend: false,
+                                markers: Vec::new(),
                             },
                             series,
                         );

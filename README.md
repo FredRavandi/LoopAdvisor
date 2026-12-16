@@ -13,8 +13,9 @@ Early development. In place:
 - M0: scaffold, unit types, simulated and replay data sources, read-only guards.
 - M1: process models, Logix PID, PIDE and PPID emulation, model identification, tuning rules, robustness analysis and Logix gain conversion.
 - M2: the desktop application on simulations and recorded data, with Trend, Model and Tune screens.
+- M3: live read-only connection to one controller through the CIP allowlist proxy, loop discovery, tag maps, live trends with event markers, and a minimal audit log.
 
-Live controller communications (M3), diagnostics and reports do not exist yet.
+Diagnostics (M4), step tests, verification and reports (M5) do not exist yet. The live connection has been tested against libplctag's test server only; testing against Logix Echo and real controllers is in progress.
 
 ## Read-only guarantee
 
@@ -23,18 +24,23 @@ Read-only access is enforced in five layers:
 1. **Crate boundary.** Only `lt-comms` may depend on libplctag. `cargo deny` enforces this, and `cargo xtask deny-fixture` proves that the rule fires.
 2. **Type boundary.** Data sources implement `ReadOnlySource`, which has read methods only.
 3. **Source check.** `cargo xtask check-readonly` fails the build if write functions are named in `lt-comms`, or if any other crate mentions libplctag.
-4. **CIP allowlist proxy** (planned, M3). All controller traffic passes through an in-process proxy that forwards only allowlisted read services and drops everything else.
-5. **Integration test** (planned, M3). Every read path runs through the proxy against libplctag's test server, and the test asserts that no request outside the allowlist was sent.
+4. **CIP allowlist proxy.** All controller traffic passes through an in-process proxy on 127.0.0.1 that forwards only allowlisted read services, including those inside Multiple Service Packets and Unconnected Sends. Anything else is dropped, the connection is closed, and an alarm is raised in the UI and the audit log.
+5. **Integration tests.** Every read path runs through the proxy against libplctag's test server with zero denials; hand-built write requests in every wrapping are dropped before they reach the server; recorded traffic is replayed through the policy; the parsers and the policy are fuzzed.
+
+`cargo xtask check-unsafe` also keeps all `unsafe` code inside the single libplctag binding module.
 
 ## Build
 
-Requires Rust (the version is pinned in `rust-toolchain.toml`), `cargo-deny` and `cargo-audit`. On Windows, the MSVC build tools are also needed.
+Requires Rust (the version is pinned in `rust-toolchain.toml`), `cargo-deny`, `cargo-audit`, CMake and LLVM (libclang), because libplctag is built from source. On Windows, the MSVC build tools are also needed; install CMake and LLVM with `winget install Kitware.CMake LLVM.LLVM` and set `LIBCLANG_PATH` to LLVM's `bin` folder if bindgen cannot find it. `cargo xtask ab-server` builds libplctag's test server (bound to 127.0.0.1) for the integration tests; `cargo xtask ci` does this first.
 
 ```
 cargo xtask ci                                         # every check
 cargo run -p lt-gui --release                          # desktop application
 cargo run -p lt-gui --release -- --demo --tab tune     # identify and tune a simulated loop
 cargo run -p lt-cli -- stream --source sim --seconds 10
+cargo run -p lt-cli -- discover --address 192.168.1.10 --path 1,0 --capture capture.txt
+cargo run -p lt-cli -- stream --source cip --address 192.168.1.10 --tags ppid:LIC300 --seconds 60
+cargo run -p lt-cli -- check-emulator --session session.csv
 cargo build --release -p lt-gui --target x86_64-pc-windows-msvc
 ```
 
@@ -45,9 +51,10 @@ On virtual machines or remote desktops without a usable GPU, add `--software-ren
 | Path | Contents |
 |---|---|
 | `crates/lt-core` | Unit newtypes, time series, loop configuration model |
-| `crates/lt-comms` | `ReadOnlySource`, simulated and replay sources (live CIP source from M3) |
+| `crates/lt-comms` | `ReadOnlySource`, simulated, replay and live CIP sources, the CIP allowlist proxy |
 | `crates/lt-sim` | Process models and controller emulation |
-| `crates/lt-ident`, `lt-tuning`, `lt-diag`, `lt-report` | Identification, tuning, diagnostics, reports (later milestones) |
+| `crates/lt-ident`, `lt-tuning` | Identification and tuning |
+| `crates/lt-diag`, `lt-report` | Event markers and the emulator check (diagnostics in M4); session files and the audit log (reports in M5) |
 | `crates/lt-gui`, `crates/lt-cli` | Desktop application and headless tool |
 | `xtask` | Guard and build tasks |
-| `testdata` | Golden data files |
+| `testdata` | Golden data files and recorded CIP traffic |

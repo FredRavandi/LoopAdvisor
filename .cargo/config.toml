@@ -1,5 +1,13 @@
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# Static CRT (CLAUDE.md §2). The libplctag headers declare their functions
+# as DLL imports even in the static build, so the MSVC linker reports
+# LNK4217 and LNK4286 for every call inside the library. The calls resolve
+# to the statically linked code; only these two warning numbers are hidden.
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/IGNORE:4217",
+    "-C", "link-arg=/IGNORE:4286",
+]
 
 [alias]
 xtask = "run --quiet -p xtask --"

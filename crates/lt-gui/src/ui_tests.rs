@@ -234,3 +234,56 @@ fn every_character_in_the_ui_has_a_glyph() {
     });
     assert!(missing.is_empty(), "no glyph for {missing:?}");
 }
+
+#[test]
+fn live_status_and_alarm_banner() {
+    use crate::live::LiveStatus;
+    use lt_core::config::{ConnectionStatus, SourceDiagnostics};
+    use lt_core::events::{DenyReason, ProxyAlarm};
+    let ctx = egui::Context::default();
+    let mut app = app();
+    let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
+    let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+    app.attach_for_test(WorkerHandle::for_test(cmd_tx, ev_rx));
+    let mut i = info(Vec::new());
+    i.kind = SourceKind::Live;
+    ev_tx.send(WorkerEvent::Opened(Box::new(i))).unwrap();
+    ev_tx
+        .send(WorkerEvent::Live(Box::new(LiveStatus {
+            status: ConnectionStatus::Connected,
+            diagnostics: Some(SourceDiagnostics {
+                requests_allowed: 42,
+                ..SourceDiagnostics::default()
+            }),
+            dropped_rows: 0,
+            last_error: None,
+            late_polls: 0,
+        })))
+        .unwrap();
+    frame(&ctx, &mut app);
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("proxy 42 allowed · 0 denied"), "{text}");
+    assert!(text.contains("Live"));
+
+    let alarm = ProxyAlarm {
+        time: UNIX_EPOCH,
+        controller: "10.0.0.5 path 1,0".into(),
+        reason: DenyReason::CipService {
+            class: None,
+            service: 0x4D,
+        },
+        frame_hex_prefix: "6F00".into(),
+    };
+    ev_tx.send(WorkerEvent::Alarm(Box::new(alarm))).unwrap();
+    frame(&ctx, &mut app);
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("CIP proxy alarm on 10.0.0.5"), "{text}");
+    assert!(text.contains("Acknowledge"));
+    assert!(text.contains("PROXY ALARM"));
+    app.alarm.as_mut().unwrap().acknowledged = true;
+    let text = frame(&ctx, &mut app);
+    assert!(!text.contains("Acknowledge"));
+    // The badge stays until the next connection.
+    assert!(text.contains("PROXY ALARM"));
+    app.shutdown();
+}

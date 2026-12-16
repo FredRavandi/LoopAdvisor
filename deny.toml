@@ -34,6 +34,22 @@ exceptions = [
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
     # Dynamic loader used by wgpu; ISC is functionally equivalent to MIT.
     { crate = "libloading", allow = ["ISC"] },
+    # libplctag, compiled into plctag-sys, used under MPL-2.0 (D-027).
+    # THIRD_PARTY.md gives the licence text and the source location.
+    { crate = "plctag-sys", allow = ["MPL-2.0"] },
+]
+
+
+# plctag-sys declares MIT, but it compiles in libplctag (C), which is
+# dual-licensed MPL-2.0 or LGPL-2.0-or-later. Declare the real licence so
+# that cargo-deny checks it (approved with the M3 plan on 2026-12-16,
+# DECISIONS D-027). LoopAdvisor uses libplctag under MPL-2.0.
+[[licenses.clarify]]
+crate = "plctag-sys"
+expression = "MIT AND (MPL-2.0 OR LGPL-2.0-or-later)"
+license-files = [
+    { path = "libplctag/LICENSE-1.MPL", hash = 0x7627c53c },
+    { path = "libplctag/LICENSE-2.LGPL", hash = 0x1f7fb1ad },
 ]
 
 [licenses.private]
@@ -62,6 +78,7 @@ skip = [
     { crate = "windows-sys@0.52.0", reason = "windows-rs generations in winit, wgpu and std helpers" },
     { crate = "windows-sys@0.59.0", reason = "windows-rs generations in winit, wgpu and std helpers" },
     { crate = "windows-sys@0.61.2", reason = "windows-rs generations in winit, wgpu and std helpers" },
+    { crate = "shlex@1.3.0", reason = "bindgen 0.68, a build-time dependency of plctag-sys (D-027)" },
 ]
 
 # Layer 1 of the read-only guarantee: only lt-comms may depend on libplctag.

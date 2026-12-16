@@ -1,6 +1,7 @@
 //! Drawing. Every function here only reads and changes [`App`] state and
 //! sends non-blocking commands; nothing waits on a thread or the disk.
 
+mod connect;
 mod dialogs;
 mod model;
 mod trend;
@@ -10,8 +11,10 @@ use crate::app::{App, Tab};
 use crate::plot::{duration, num};
 use crate::worker::{SourceKind, Speed, WorkerCmd};
 use egui::{Color32, RichText};
-use lt_core::config::{LoopKind, LoopMode, SignalKind};
+use lt_core::config::{ConnectionStatus, LoopKind, LoopMode, SignalKind};
 use lt_core::units::Seconds;
+
+pub use connect::ConnectForm;
 
 /// The disclaimer every screen with a recommendation shows (CLAUDE.md §1.3).
 pub const DISCLAIMER: &str = "Advisory only. Verify and apply under site MOC.";
@@ -61,6 +64,9 @@ pub fn mode_label(m: LoopMode) -> &'static str {
 /// Draws the whole window.
 pub fn draw(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::top("top_bar").show(ui, |ui| top_bar(app, ui));
+    if app.alarm.as_ref().is_some_and(|a| !a.acknowledged) {
+        egui::Panel::top("alarm_banner").show(ui, |ui| alarm_banner(app, ui));
+    }
     egui::Panel::bottom("status_bar").show(ui, |ui| status_bar(app, ui));
     if app.info().is_some_and(|i| !i.loops.is_empty()) {
         egui::Panel::left("loops")
@@ -111,6 +117,13 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
         {
             app.dialogs.source = true;
         }
+        if ui
+            .button("Connect…")
+            .on_hover_text("Read a live controller through the CIP allowlist proxy")
+            .clicked()
+        {
+            app.dialogs.connect = Some(ConnectForm::new(app.settings.recent_controllers.first()));
+        }
         match app.active.as_ref() {
             Some(a) => {
                 let label = a.info.as_ref().map_or_else(
@@ -120,6 +133,7 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
                 let kind = match app.kind() {
                     Some(SourceKind::Sim) => "Simulation",
                     Some(SourceKind::Replay) => "Replay",
+                    Some(SourceKind::Live) => "Live",
                     None => "",
                 };
                 ui.label(RichText::new(kind).weak());
@@ -147,12 +161,103 @@ fn top_bar(app: &mut App, ui: &mut egui::Ui) {
             if ui.button("Settings").clicked() {
                 app.dialogs.settings = Some(app.settings.clone());
             }
-            ui.label(RichText::new("proxy: n/a").weak()).on_hover_text(
-                "No live connection in this version. Live controller connections and the CIP \
-                 allowlist proxy arrive in M3.",
-            );
+            proxy_status(app, ui);
         });
     });
+}
+
+/// The connection state and proxy counters in the top bar.
+fn proxy_status(app: &App, ui: &mut egui::Ui) {
+    if let Some(a) = &app.alarm {
+        let r = badge(ui, "PROXY ALARM", BAD);
+        r.on_hover_text(format!(
+            "{} — {}\nRefused at {}. Frame starts {}",
+            a.alarm.controller,
+            a.alarm.reason,
+            lt_core::time::format_utc(a.alarm.time),
+            a.alarm.frame_hex_prefix
+        ));
+    }
+    let Some(live) = app.active.as_ref().and_then(|a| a.live.as_ref()) else {
+        let text = if app.kind() == Some(SourceKind::Live) {
+            "proxy: starting"
+        } else {
+            "proxy: not connected"
+        };
+        ui.label(RichText::new(text).weak()).on_hover_text(
+            "Live connections run through the CIP allowlist proxy, which forwards read \
+             requests only.",
+        );
+        return;
+    };
+    let (state, color) = match &live.status {
+        ConnectionStatus::Connected => ("connected".to_owned(), GOOD),
+        ConnectionStatus::Backoff { failures } => (format!("retrying ({failures})"), WARN),
+        ConnectionStatus::Alarm(_) => ("closed by alarm".to_owned(), BAD),
+        ConnectionStatus::Disconnected | ConnectionStatus::Finished => {
+            ("disconnected".to_owned(), WARN)
+        }
+    };
+    let mut hover = Vec::new();
+    let mut text = state;
+    if let Some(d) = &live.diagnostics {
+        text = format!(
+            "{text} · proxy {} allowed · {} denied",
+            d.requests_allowed, d.requests_denied
+        );
+        hover.push(format!(
+            "Requests {:.1}/s (cap {:.0}/s); held back by the cap {:.1} s in total",
+            d.requests_per_s, d.request_cap_per_s, d.throttled_s
+        ));
+        if let Some(rtt) = d.rtt_s {
+            hover.push(format!("Round trip {}", duration(rtt)));
+        }
+        for (tag, e) in &d.bad_tags {
+            hover.push(format!("Not read: {tag} ({e})"));
+        }
+    }
+    if live.dropped_rows > 0 {
+        hover.push(format!(
+            "{} rows not shown because the display fell behind (all are in the spool)",
+            live.dropped_rows
+        ));
+    }
+    if live.late_polls > 0 {
+        hover.push(format!("{} polls started late", live.late_polls));
+    }
+    if let Some(e) = &live.last_error {
+        hover.push(format!("Last error: {e}"));
+    }
+    let r = ui.label(RichText::new(text).color(color));
+    if !hover.is_empty() {
+        r.on_hover_text(hover.join("\n"));
+    }
+}
+
+/// The red banner shown until the user acknowledges a proxy alarm.
+fn alarm_banner(app: &mut App, ui: &mut egui::Ui) {
+    let Some(a) = app.alarm.as_mut() else { return };
+    let mut ack = false;
+    egui::Frame::new()
+        .fill(BAD)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "CIP proxy alarm on {}: {}. The request was not sent, the connection \
+                         was closed and it will not reopen by itself. Frame starts {}.",
+                        a.alarm.controller, a.alarm.reason, a.alarm.frame_hex_prefix
+                    ))
+                    .strong()
+                    .color(Color32::WHITE),
+                );
+                ack = ui.button("Acknowledge").clicked();
+            });
+        });
+    if ack {
+        a.acknowledged = true;
+    }
 }
 
 fn tab_bar(app: &mut App, ui: &mut egui::Ui) {
@@ -333,6 +438,11 @@ fn transport(app: &mut App, ui: &mut egui::Ui) {
     let play = a.play;
     let finished = a.finished;
     let kind = info.kind;
+    if kind == SourceKind::Live {
+        ui.label(RichText::new("live").color(GOOD))
+            .on_hover_text(format!("Polling every {}", duration(info.period.get())));
+        return;
+    }
     let range = info.time_range;
     let playing = play.is_some_and(|p| p.playing);
     let mut cmds = Vec::new();

@@ -92,7 +92,21 @@ pub struct Active {
     pub finished: bool,
     /// Rows received.
     pub rows: u64,
+    /// Live source: connection state and counters.
+    pub live: Option<crate::live::LiveStatus>,
 }
+
+/// A CIP proxy alarm and whether the user has acknowledged it.
+#[derive(Debug, Clone)]
+pub struct AlarmState {
+    /// The alarm.
+    pub alarm: lt_core::events::ProxyAlarm,
+    /// The user pressed Acknowledge.
+    pub acknowledged: bool,
+}
+
+/// Most event markers kept.
+pub const MAX_MARKERS: usize = 5000;
 
 /// Trend view state.
 #[derive(Debug, Clone)]
@@ -257,6 +271,8 @@ pub struct Dialogs {
     pub settings: Option<Settings>,
     /// About dialog open.
     pub about: bool,
+    /// Connect dialog, with the values being edited.
+    pub connect: Option<crate::ui::ConnectForm>,
 }
 
 /// The simple CSV import form.
@@ -464,6 +480,10 @@ pub struct App {
     pub loops: HashMap<LoopId, LoopState>,
     /// Dialogs.
     pub dialogs: Dialogs,
+    /// The last CIP proxy alarm. It outlives the source it closed.
+    pub alarm: Option<AlarmState>,
+    /// Event markers of the live source, oldest first.
+    pub markers: VecDeque<(LoopId, lt_diag::Event)>,
     /// Loop browser filter.
     pub search: String,
     /// Status messages, newest last.
@@ -511,6 +531,8 @@ impl App {
             trend: TrendView::new(window),
             loops: HashMap::new(),
             dialogs: Dialogs::default(),
+            alarm: None,
+            markers: VecDeque::new(),
             search: String::new(),
             messages: VecDeque::new(),
             frames: FrameStats::default(),
@@ -589,10 +611,15 @@ impl App {
         } else {
             None
         };
+        let audit = self
+            .settings
+            .effective_data_dir()
+            .map(|d| d.join("audit.jsonl"));
         match worker::spawn(
             spec.clone(),
             self.io.tx.clone(),
             spool_dir,
+            audit,
             self.wake.clone(),
         ) {
             Ok(handle) => {
@@ -604,12 +631,14 @@ impl App {
                     play: None,
                     finished: false,
                     rows: 0,
+                    live: None,
                 });
                 self.dialogs.source = false;
+                self.dialogs.connect = None;
                 let path = match &spec {
                     SourceSpec::ScenarioFile(p) | SourceSpec::Session(p) => Some(p.clone()),
                     SourceSpec::Simple { path, .. } => Some(path.clone()),
-                    SourceSpec::Scenario(_) => None,
+                    SourceSpec::Scenario(_) | SourceSpec::Controller(_) => None,
                 };
                 if let Some(p) = path {
                     self.settings.add_recent(p);
@@ -626,6 +655,7 @@ impl App {
             a.handle.stop();
         }
         self.store = Store::default();
+        self.markers.clear();
         self.loops.clear();
         self.selected = None;
         self.trend = TrendView::new(self.settings.trend_window_s);
@@ -1006,6 +1036,45 @@ impl App {
                     a.handle.stop();
                 }
             }
+            WorkerEvent::Live(s) => {
+                if let Some(e) = &s.last_error
+                    && a.live.as_ref().and_then(|l| l.last_error.as_ref()) != Some(e)
+                {
+                    let e = e.clone();
+                    a.live = Some(*s);
+                    self.note(e, true);
+                } else {
+                    a.live = Some(*s);
+                }
+            }
+            WorkerEvent::Alarm(alarm) => {
+                self.note(
+                    format!(
+                        "CIP proxy alarm: {}. The connection is closed.",
+                        alarm.reason
+                    ),
+                    true,
+                );
+                self.alarm = Some(AlarmState {
+                    alarm: *alarm,
+                    acknowledged: false,
+                });
+            }
+            WorkerEvent::Markers(m) => {
+                for (id, e) in m {
+                    if self.markers.len() >= MAX_MARKERS {
+                        self.markers.pop_front();
+                    }
+                    self.markers.push_back((id, e));
+                }
+            }
+            WorkerEvent::Config(c) => {
+                if let Some(info) = a.info.as_mut()
+                    && let Some(slot) = info.loops.iter_mut().find(|l| l.id == c.id)
+                {
+                    *slot = *c;
+                }
+            }
         }
     }
 
@@ -1079,6 +1148,11 @@ impl App {
             FileReply::Detected(Detected::DataDir(p)) => {
                 if let Some(s) = self.dialogs.settings.as_mut() {
                     s.data_dir = Some(p);
+                }
+            }
+            FileReply::Detected(Detected::TagMap(p)) => {
+                if let Some(f) = self.dialogs.connect.as_mut() {
+                    f.map_path = p.display().to_string();
                 }
             }
             FileReply::Cancelled => {}
@@ -1523,6 +1597,7 @@ impl App {
             play: None,
             finished: false,
             rows: 0,
+            live: None,
         });
     }
 

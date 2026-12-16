@@ -1,14 +1,18 @@
 //! LoopAdvisor build and guard tasks.
 //!
 //! ```text
-//! cargo xtask check-readonly   source tripwire for the read-only guarantee
-//! cargo xtask deny-fixture     proves the cargo-deny plctag ban fires
+//! cargo xtask check-readonly        source tripwire for the read-only guarantee
+//! cargo xtask check-unsafe          `unsafe` only in the lt-comms FFI module
+//! cargo xtask deny-fixture          proves the cargo-deny plctag ban fires
 //! cargo xtask check-ui-nonblocking  no blocking calls in UI-thread code
-//! cargo xtask ci               every check in CLAUDE.md §4, stops at the first failure
+//! cargo xtask ab-server             builds the loopback-only ab_server test server
+//! cargo xtask ci                    every check in CLAUDE.md §4, stops at the first failure
 //! ```
 
+mod abserver;
 mod nonblocking;
 mod readonly;
+mod unsafety;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -39,6 +43,26 @@ fn check_readonly() -> Result<(), String> {
             violations.len()
         ))
     }
+}
+
+fn check_unsafe() -> Result<(), String> {
+    let problems = unsafety::check_workspace(&workspace_root()).map_err(|e| e.to_string())?;
+    if problems.is_empty() {
+        println!(
+            "check-unsafe: OK (unsafe code only in {})",
+            unsafety::FFI_MODULE
+        );
+        Ok(())
+    } else {
+        for p in &problems {
+            eprintln!("{p}");
+        }
+        Err(format!("check-unsafe: {} problem(s)", problems.len()))
+    }
+}
+
+fn ab_server() -> Result<(), String> {
+    abserver::build(&workspace_root()).map(|p| println!("ab-server: built {}", p.display()))
 }
 
 fn check_ui_nonblocking() -> Result<(), String> {
@@ -132,6 +156,10 @@ fn run_step(name: &str, args: &[&str]) -> Result<(), String> {
 }
 
 fn ci() -> Result<(), String> {
+    // The proxy integration tests need the test server (CLAUDE.md §1.2,
+    // layer 5).
+    println!("==> ab-server");
+    ab_server()?;
     run_step("fmt", &["fmt", "--all", "--", "--check"])?;
     run_step(
         "clippy",
@@ -149,6 +177,8 @@ fn ci() -> Result<(), String> {
     run_step("audit", &["audit"])?;
     println!("==> check-readonly");
     check_readonly()?;
+    println!("==> check-unsafe");
+    check_unsafe()?;
     println!("==> deny-fixture");
     deny_fixture()?;
     println!("==> check-ui-nonblocking");
@@ -163,10 +193,13 @@ fn main() -> ExitCode {
         "check-readonly" => check_readonly(),
         "deny-fixture" => deny_fixture(),
         "check-ui-nonblocking" => check_ui_nonblocking(),
+        "check-unsafe" => check_unsafe(),
+        "ab-server" => ab_server(),
         "ci" => ci(),
         _ => {
             eprintln!(
-                "usage: cargo xtask <check-readonly | deny-fixture | check-ui-nonblocking | ci>"
+                "usage: cargo xtask <check-readonly | check-unsafe | deny-fixture | \
+                 check-ui-nonblocking | ab-server | ci>"
             );
             return ExitCode::from(2);
         }

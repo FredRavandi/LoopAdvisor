@@ -264,6 +264,7 @@ fn fit_plot(ui: &mut egui::Ui, r: &analysis::ModelResult, f: &ModelFit) {
         interactive: true,
         auto_x: true,
         legend: true,
+        markers: Vec::new(),
     };
     pane(
         ui,

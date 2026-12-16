@@ -32,6 +32,63 @@ pub enum DenyReason {
         /// Short description of where parsing failed.
         detail: String,
     },
+    /// An allowlisted service in a place where it is not allowed, for
+    /// example a Multiple Service Packet inside another one, or a Forward
+    /// Open sent over a connection.
+    Misplaced {
+        /// Target class, if a logical class segment was present.
+        class: Option<u16>,
+        /// The service code.
+        service: u8,
+        /// Where it was found.
+        detail: String,
+    },
+    /// Connected data for a connection that this proxy did not see open.
+    UnknownConnection {
+        /// The connection id in the connected address item.
+        connection_id: u32,
+    },
+}
+
+impl std::fmt::Display for DenyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn class_text(class: &Option<u16>) -> String {
+            match class {
+                Some(c) => format!("class 0x{c:02X}"),
+                None => "a tag (symbolic path)".to_owned(),
+            }
+        }
+        match self {
+            DenyReason::EncapsulationCommand { command } => {
+                write!(f, "EtherNet/IP command 0x{command:04X} is not allowed")
+            }
+            DenyReason::CipService { class, service } => write!(
+                f,
+                "CIP service 0x{service:02X} on {} is not allowed",
+                class_text(class)
+            ),
+            DenyReason::ForwardOpenTransportClass { class } => write!(
+                f,
+                "Forward Open for transport class {class} (only class 3, explicit messaging, is allowed)"
+            ),
+            DenyReason::Unparseable { detail } => {
+                write!(f, "request could not be parsed: {detail}")
+            }
+            DenyReason::Misplaced {
+                class,
+                service,
+                detail,
+            } => write!(
+                f,
+                "CIP service 0x{service:02X} on {} is not allowed {detail}",
+                class_text(class)
+            ),
+            DenyReason::UnknownConnection { connection_id } => write!(
+                f,
+                "connected data on unknown connection 0x{connection_id:08X}"
+            ),
+        }
+    }
 }
 
 /// An alarm raised by the CIP proxy. Every alarm closes the session.
@@ -73,6 +130,26 @@ pub enum AuditEvent {
         controller: String,
         /// Poll period in seconds.
         poll_period_s: f64,
+    },
+    /// Disconnected from a controller, by the user or after an error.
+    Disconnect {
+        /// Wall-clock time.
+        time: SystemTime,
+        /// Controller IP and path.
+        controller: String,
+        /// Why, for example "closed by user" or the last error.
+        reason: String,
+    },
+    /// Loop discovery ran on a controller.
+    Discovery {
+        /// Wall-clock time.
+        time: SystemTime,
+        /// Controller IP and path.
+        controller: String,
+        /// Number of loops found.
+        loops_found: usize,
+        /// Notes, such as skipped arrays or unreadable templates.
+        notes: Vec<String>,
     },
     /// A set of tags started being read.
     TagsRead {

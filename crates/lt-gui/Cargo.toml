@@ -17,6 +17,7 @@ lt-ident.workspace = true
 lt-tuning.workspace = true
 lt-comms.workspace = true
 lt-report.workspace = true
+lt-diag.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

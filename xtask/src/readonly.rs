@@ -27,6 +27,8 @@ pub const FORBIDDEN_IN_COMMS: &[&str] = &[
     ".write(",
     "set_value",
     "write_tag",
+    // libplctag's raw CIP pseudo-tag sends whatever request the caller builds.
+    "@raw",
 ];
 
 /// Identifiers that must not appear in any crate other than `lt-comms`.

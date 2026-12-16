@@ -16,6 +16,7 @@ mod app;
 mod args;
 mod files;
 mod io;
+mod live;
 mod plot;
 mod settings;
 mod store;

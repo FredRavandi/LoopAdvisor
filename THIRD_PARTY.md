@@ -4,12 +4,13 @@ LoopAdvisor contains no code, UI assets or text copied from commercial products.
 
 ## Rust crates
 
-LoopAdvisor depends on open-source Rust crates listed in `Cargo.lock`. `cargo deny check licenses` (configuration in `deny.toml`) allows only MIT, Apache-2.0, BSD, zlib and closely related permissive licences, with two scoped exceptions:
+LoopAdvisor depends on open-source Rust crates listed in `Cargo.lock`. `cargo deny check licenses` (configuration in `deny.toml`) allows only MIT, Apache-2.0, BSD, zlib and closely related permissive licences, with three scoped exceptions:
 
 | Crate | Licence | Why it is allowed |
 |---|---|---|
 | `epaint_default_fonts` | OFL-1.1 and Ubuntu Font Licence 1.0 (plus MIT for the parts below) | The fonts egui draws text with. Both font licences permit bundling the fonts in software. |
 | `libloading` | ISC | Used by the graphics stack to load system graphics libraries at run time. ISC is functionally equivalent to MIT. |
+| `plctag-sys` (libplctag 2.6.3) | MIT (crate) and MPL-2.0 or LGPL-2.0-or-later (libplctag), used under MPL-2.0 | The Logix protocol library (SPEC §6.2), statically linked and unmodified. Source: https://github.com/libplctag/libplctag (v2.6.3). The MPL-2.0 text is in `crates/lt-comms/licenses/libplctag-MPL-2.0.txt` and in the About box. Approved by the user on 2026-12-16 (DECISIONS D-027). |
 
 ## Fonts embedded in the desktop application
 

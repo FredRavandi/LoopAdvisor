@@ -1,4 +1,5 @@
-//! Dialogs: open a source, import a simple CSV, settings, about.
+//! Dialogs: open a source, import a simple CSV, settings, about. The
+//! Connect dialog is in `connect.rs`.
 
 use super::{BAD, DISCLAIMER, GOOD, READ_ONLY, WARN, badge};
 use crate::app::{App, ImportForm};
@@ -29,6 +30,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
     if app.dialogs.about {
         about(app, ctx);
+    }
+    if app.dialogs.connect.is_some() {
+        super::connect::show(app, ctx);
     }
 }
 
@@ -65,12 +69,20 @@ fn source(app: &mut App, ctx: &egui::Context) {
     let mut action: Option<SourceSpec> = None;
     let mut pick: Option<Pick> = None;
     let mut path_to_open: Option<PathBuf> = None;
+    let mut connect = false;
     egui::Window::new("Open a source")
         .open(&mut open)
         .collapsible(false)
         .default_width(620.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Live controller").strong());
+                if ui.button("Connect to a controller…").clicked() {
+                    connect = true;
+                }
+            });
+            ui.separator();
             ui.label(RichText::new("Simulation scenarios").strong());
             egui::Grid::new("scenarios")
                 .striped(true)
@@ -134,6 +146,12 @@ fn source(app: &mut App, ctx: &egui::Context) {
         });
     if !open {
         app.dialogs.source = false;
+    }
+    if connect {
+        app.dialogs.source = false;
+        app.dialogs.connect = Some(super::ConnectForm::new(
+            app.settings.recent_controllers.first(),
+        ));
     }
     if let Some(s) = action {
         app.open(s);
@@ -510,7 +528,11 @@ fn settings(app: &mut App, ctx: &egui::Context) {
     app.dialogs.settings = if open { Some(s) } else { None };
 }
 
-const LICENCES: [(&str, &str); 5] = [
+const LICENCES: [(&str, &str); 6] = [
+    (
+        lt_comms::cip::COMMS_LIBRARY,
+        lt_comms::cip::COMMS_LIBRARY_LICENCE,
+    ),
     (
         "Ubuntu font (Ubuntu Font Licence 1.0)",
         include_str!("../../licenses/UFL.txt"),
@@ -554,8 +576,9 @@ fn about(app: &mut App, ctx: &egui::Context) {
             ui.colored_label(WARN, DISCLAIMER);
             ui.label(
                 RichText::new(
-                    "This version works on simulations and recordings only; live connections \
-                     arrive in M3. No network connections, no telemetry, no automatic updates.",
+                    "Live controllers are read through a CIP library and an in-process allowlist \
+                     proxy on 127.0.0.1 that forwards read requests only. No other network \
+                     listeners, no telemetry, no automatic updates.",
                 )
                 .weak(),
             );
@@ -563,7 +586,8 @@ fn about(app: &mut App, ctx: &egui::Context) {
             ui.label(RichText::new("Third-party licences").strong());
             ui.label(
                 "LoopAdvisor is built with Rust crates under MIT, Apache-2.0, BSD, zlib and ISC \
-                 licences (see THIRD_PARTY.md), and embeds the fonts below.",
+                 licences (see THIRD_PARTY.md), links the CIP library below under MPL-2.0, and \
+                 embeds the fonts below.",
             );
             egui::ScrollArea::vertical()
                 .max_height(300.0)
