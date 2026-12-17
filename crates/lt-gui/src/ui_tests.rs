@@ -82,6 +82,15 @@ fn badge_and_disclaimer_are_on_every_tab() {
         app.tab = tab;
         let text = frame(&ctx, &mut app);
         assert!(text.contains(READ_ONLY), "{tab:?}: no read-only badge");
+        if tab == Tab::Help {
+            // Help recommends nothing, so it has no banner. The status bar
+            // still carries the sentence (and the overview page repeats it).
+            assert!(
+                text.contains(DISCLAIMER),
+                "Help: the status bar lost the disclaimer"
+            );
+            continue;
+        }
         let banner = !matches!(tab, Tab::Trend | Tab::Model);
         assert_eq!(
             text.matches(DISCLAIMER).count(),
@@ -371,6 +380,14 @@ fn every_character_in_the_ui_has_a_glyph() {
         .flat_map(str::chars)
         .filter(|c| !c.is_ascii())
         .collect();
+    // The Help pages are prose, not code: every character counts, and the
+    // pages are drawn in both fonts (body text and code spans).
+    chars.extend(
+        crate::help_doc::PAGE_SOURCES
+            .iter()
+            .flat_map(|(_, src)| src.chars())
+            .filter(|c| !c.is_ascii()),
+    );
     chars.sort_unstable();
     chars.dedup();
     assert!(!chars.is_empty(), "the scan found no characters at all");
@@ -385,6 +402,116 @@ fn every_character_in_the_ui_has_a_glyph() {
             .collect()
     });
     assert!(missing.is_empty(), "no glyph for {missing:?}");
+}
+
+#[test]
+fn the_help_tab_opens_the_page_of_the_tab_it_was_opened_from() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.open(SourceSpec::Scenario("fopdt-basic".into()));
+    until(&ctx, &mut app, "data", |a| a.store.len() > 5);
+    // Every working tab offers the button; Help offers the way back.
+    for (tab, _, _) in Tab::ALL {
+        app.tab = tab;
+        let text = frame(&ctx, &mut app);
+        let want = if tab == Tab::Help {
+            "Back"
+        } else {
+            "? Help on this tab"
+        };
+        assert!(text.contains(want), "{tab:?}: no '{want}' button");
+    }
+    // F1 and the button go to the page that explains the tab, and back.
+    for (tab, _, _) in Tab::ALL {
+        if tab == Tab::Help {
+            continue;
+        }
+        app.tab = tab;
+        app.toggle_help();
+        assert_eq!(app.tab, Tab::Help);
+        assert_eq!(app.help.pages[app.help.page].id, tab.help_page());
+        let text = frame(&ctx, &mut app);
+        assert!(text.contains("Contents"), "{tab:?}: no contents list");
+        app.toggle_help();
+        assert_eq!(app.tab, tab, "{tab:?}: Back did not return");
+    }
+    // Every working tab's page exists.
+    for (tab, _, _) in Tab::ALL {
+        assert!(
+            app.help.index_of(tab.help_page()).is_some(),
+            "{tab:?}: no Help page '{}'",
+            tab.help_page()
+        );
+    }
+}
+
+#[test]
+fn the_working_tabs_carry_no_help_text_but_keep_their_safety_lines() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.open(SourceSpec::Scenario("fopdt-basic".into()));
+    until(&ctx, &mut app, "data", |a| a.store.len() > 5);
+    // Sentences of the old collapsed help sections, and their headings.
+    const GONE: [&str; 10] = [
+        "Help: choosing and reading a model",
+        "Help: reading a recommendation",
+        "Help: loop health checks",
+        "Help: running a step test",
+        "Help: verifying a change",
+        "Help: the report and the analysis file",
+        "Four model shapes are tried",
+        "Slow, Medium and Fast are lambda tunings",
+        "Wait until the PV has settled",
+        "Reports and exports are logged in the audit log",
+    ];
+    for (tab, _, _) in Tab::ALL {
+        if tab == Tab::Help {
+            continue;
+        }
+        app.tab = tab;
+        let text = frame(&ctx, &mut app);
+        for gone in GONE {
+            assert!(!text.contains(gone), "{tab:?} still shows '{gone}'");
+        }
+        // The safety statements of CLAUDE.md section 1.3 stay on the screen.
+        assert!(text.contains(READ_ONLY), "{tab:?}: no read-only badge");
+        assert!(text.contains(DISCLAIMER), "{tab:?}: no advisory line");
+    }
+    app.tab = Tab::Test;
+    let text = frame(&ctx, &mut app);
+    assert!(
+        text.contains("does not move anything"),
+        "the Test tab lost its statement that it moves nothing"
+    );
+    // The working tabs are not the place for help: no tab paints more than
+    // a screenful of explanation outside its data.
+    for (tab, _, _) in Tab::ALL {
+        if tab == Tab::Help {
+            continue;
+        }
+        app.tab = tab;
+        let text = frame(&ctx, &mut app);
+        let longest = text.lines().map(str::len).max().unwrap_or(0);
+        assert!(longest < 260, "{tab:?}: a line of {longest} characters");
+    }
+}
+
+#[test]
+fn every_help_page_draws_and_its_title_is_painted() {
+    let ctx = egui::Context::default();
+    let mut app = app();
+    app.tab = Tab::Help;
+    for i in 0..app.help.pages.len() {
+        app.help.page = i;
+        app.request_help_images();
+        let text = frame(&ctx, &mut app);
+        let title = app.help.pages[i].title;
+        assert!(text.contains(title), "page '{title}' did not draw");
+        assert!(
+            !text.contains("not written yet") || app.help.pages[i].id != "overview",
+            "overview is a stub"
+        );
+    }
 }
 
 #[test]

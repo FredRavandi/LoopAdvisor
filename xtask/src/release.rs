@@ -39,7 +39,7 @@ pub const THUMBPRINT_VAR: &str = "LOOPADVISOR_SIGN_THUMBPRINT";
 pub const TIMESTAMP_VAR: &str = "LOOPADVISOR_SIGN_TIMESTAMP_URL";
 
 /// Where Cargo puts build output: `CARGO_TARGET_DIR`, else `<root>/target`.
-fn target_dir(root: &Path) -> PathBuf {
+pub(crate) fn target_dir(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR")
         .filter(|v| !v.is_empty())
         .map_or_else(|| root.join("target"), PathBuf::from)

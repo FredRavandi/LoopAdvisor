@@ -21,7 +21,6 @@ const STEP_PCT: f64 = 0.5;
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     super::tune::banner(ui);
-    super::help::show(ui, super::help::Topic::Test);
     let Some(cfg) = app.selected_config().cloned() else {
         ui.label("Open a source and select a loop first.");
         return;
@@ -137,10 +136,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ))
             ));
             if s.doublet {
-                ui.label(
-                    "Then step back to the start (a doublet). It shows whether the process is \
-                     linear and whether the valve sticks.",
-                );
+                ui.label("Then step back to the start (a doublet).");
             }
             for n in &s.notes {
                 ui.colored_label(WARN, n);
@@ -150,13 +146,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.label("No current value yet.");
         }
     }
-    ui.label(
-        RichText::new(format!(
-            "PV noise σ {} % of span; the suggestion keeps the response at least 5 noise bands.",
-            num(sigma)
-        ))
-        .weak(),
-    );
+    ui.label(RichText::new(format!("PV noise σ {} % of span.", num(sigma))).weak());
     ui.separator();
 
     // 3. Steady state.

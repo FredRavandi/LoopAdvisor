@@ -27,6 +27,7 @@ tracing-subscriber.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_plot.workspace = true
+png.workspace = true
 
 # Native file dialogs on Windows only. Other platforms use a path box and
 # drag-and-drop (rfd needs GTK or the XDG portal there).

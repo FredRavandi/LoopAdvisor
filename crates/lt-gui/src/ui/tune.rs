@@ -31,7 +31,6 @@ pub fn banner(ui: &mut egui::Ui) {
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     banner(ui);
-    super::help::show(ui, super::help::Topic::Tune);
     let Some(cfg) = app.selected_config().cloned() else {
         ui.label("Open a source and select a loop first.");
         return;

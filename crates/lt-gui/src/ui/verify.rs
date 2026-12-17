@@ -6,7 +6,6 @@
 //! made on the Tune tab, the gains now in the controller (detected, or
 //! typed in), and a setpoint step made by the engineer in the controller.
 
-use super::help::{self, Topic};
 use super::tune::banner;
 use super::{ALT, BAD, GOOD, PV, WARN};
 use crate::analysis::members;
@@ -82,7 +81,6 @@ fn gain_table(
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     banner(ui);
-    help::show(ui, Topic::Verify);
     let Some(cfg) = app.selected_config().cloned() else {
         ui.label("Open a source and select a loop first.");
         return;
@@ -230,9 +228,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new("3. Response to a setpoint step").strong());
         ui.label(
             RichText::new(format!(
-                "Make a small setpoint step in the controller. The program looks for the first \
-                 step of at least {min_step:.1} % after the change and never moves the \
-                 setpoint itself."
+                "Make a small setpoint step (at least {min_step:.1} %) in the controller. \
+                 The program never moves the setpoint."
             ))
             .weak(),
         );

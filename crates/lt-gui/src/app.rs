@@ -11,8 +11,9 @@ use crate::analysis::{
     HealthResult, IdentJob, Method, ModelResult, Structure, TuneChoice, TuneJob, TuneResult,
     VerifyJob, VerifyOutput,
 };
-use crate::args::{Args, StartTab};
+use crate::args::{Args, StartDialog, StartTab};
 use crate::files::{self, Detected, FileReply, Pick};
+use crate::help_doc;
 use crate::io::{IoCmd, IoEvent, IoHandle};
 use crate::settings::Settings;
 use crate::store::Store;
@@ -62,11 +63,27 @@ pub enum Tab {
     Verify,
     /// Reports.
     Report,
+    /// Help pages.
+    Help,
 }
 
 impl Tab {
+    /// The Help page that explains this tab.
+    pub fn help_page(self) -> &'static str {
+        match self {
+            Tab::Trend => "trend",
+            Tab::Model => "model",
+            Tab::Tune => "tune",
+            Tab::Health => "health",
+            Tab::Test => "test",
+            Tab::Verify => "verify",
+            Tab::Report => "report",
+            Tab::Help => "overview",
+        }
+    }
+
     /// Tabs in display order with their availability note.
-    pub const ALL: [(Tab, &'static str, Option<&'static str>); 7] = [
+    pub const ALL: [(Tab, &'static str, Option<&'static str>); 8] = [
         (Tab::Trend, "Trend", None),
         (Tab::Model, "Model", None),
         (Tab::Tune, "Tune", None),
@@ -74,8 +91,71 @@ impl Tab {
         (Tab::Test, "Test", None),
         (Tab::Verify, "Verify", None),
         (Tab::Report, "Report", None),
+        (Tab::Help, "Help", None),
     ];
 }
+
+/// A picture of the Help pages.
+#[derive(Clone)]
+pub enum HelpImage {
+    /// Being decoded by the I/O worker.
+    Waiting,
+    /// Decoded; the texture is made on the next frame.
+    Decoded(egui::ColorImage),
+    /// On the screen's texture memory.
+    Ready(egui::TextureHandle),
+    /// Why it cannot be shown.
+    Failed(String),
+}
+
+/// Help tab state.
+pub struct HelpState {
+    /// The pages, parsed once.
+    pub pages: Vec<help_doc::Page>,
+    /// The page shown.
+    pub page: usize,
+    /// The tab the Help button or F1 was pressed on.
+    pub came_from: Option<Tab>,
+    /// Pictures by name, decoded as pages need them.
+    pub images: HashMap<String, HelpImage>,
+}
+
+impl HelpState {
+    fn new() -> Self {
+        Self {
+            pages: help_doc::load(),
+            page: 0,
+            came_from: None,
+            images: HashMap::new(),
+        }
+    }
+
+    /// The index of page `id`.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.pages.iter().position(|p| p.id == id)
+    }
+}
+
+/// When a screenshot is taken and whether it has been.
+#[derive(Debug, Clone)]
+struct ShotPlan {
+    path: PathBuf,
+    /// Least seconds since start.
+    after: f64,
+    /// Give up after this many seconds.
+    timeout: f64,
+    sent: bool,
+    /// When the demo or the data first allowed the shot.
+    ready_at: Option<Instant>,
+}
+
+/// Set when a screenshot gave up waiting; `main` then exits with an error.
+pub static SCREENSHOT_TIMED_OUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// How long the screen stays unchanged before a screenshot, so that plots
+/// and tables have been drawn with the final data.
+const SHOT_SETTLE: Duration = Duration::from_millis(1500);
 
 /// The open source.
 pub struct Active {
@@ -635,6 +715,8 @@ pub struct App {
     pub health: HealthState,
     /// Report tab.
     pub report: ReportState,
+    /// Help tab state.
+    pub help: HelpState,
     /// Dialogs.
     pub dialogs: Dialogs,
     /// The last CIP proxy alarm. It outlives the source it closed.
@@ -654,7 +736,7 @@ pub struct App {
     demo_ff: bool,
     start_tab: Tab,
     bench: Option<Bench>,
-    screenshot: Option<(PathBuf, f64, bool)>,
+    screenshot: Option<ShotPlan>,
     started: Instant,
     frame_start: Option<Instant>,
     logic_end: Option<Instant>,
@@ -680,6 +762,7 @@ impl App {
             StartTab::Verify => Tab::Verify,
             StartTab::Report => Tab::Report,
             StartTab::Feedforward => Tab::Tune,
+            StartTab::Help => Tab::Help,
         };
         let window = settings.trend_window_s;
         let mut app = Self {
@@ -695,6 +778,7 @@ impl App {
             loops: HashMap::new(),
             health: HealthState::default(),
             report: ReportState::default(),
+            help: HelpState::new(),
             dialogs: Dialogs::default(),
             alarm: None,
             markers: VecDeque::new(),
@@ -708,10 +792,13 @@ impl App {
             demo_ff: args.tab == StartTab::Feedforward,
             start_tab,
             bench: None,
-            screenshot: args
-                .screenshot
-                .clone()
-                .map(|p| (p, args.screenshot_after, false)),
+            screenshot: args.screenshot.clone().map(|path| ShotPlan {
+                path,
+                after: args.screenshot_after,
+                timeout: args.screenshot_timeout,
+                sent: false,
+                ready_at: None,
+            }),
             started: Instant::now(),
             frame_start: None,
             logic_end: None,
@@ -740,9 +827,87 @@ impl App {
         } else if args.connect.is_some() {
             crate::ui::connect_from_args(&mut app, args);
         } else {
-            app.dialogs.source = true;
+            // Starting on the Help tab is for reading: no window in front.
+            app.dialogs.source = start_tab != Tab::Help;
+        }
+        match args.dialog {
+            Some(StartDialog::Open) => app.dialogs.source = true,
+            Some(StartDialog::Connect) => {
+                app.dialogs.source = false;
+                app.dialogs.connect = Some(crate::ui::ConnectForm::new(None));
+            }
+            Some(StartDialog::Settings) => {
+                app.dialogs.source = false;
+                app.dialogs.settings = Some(app.settings.clone());
+            }
+            None => {}
+        }
+        if app.tab == Tab::Help {
+            if let Some(id) = &args.help_page {
+                match app.help.index_of(id) {
+                    Some(i) => app.help.page = i,
+                    None => tracing::warn!("--help-page: there is no page '{id}'"),
+                }
+            }
+            app.request_help_images();
         }
         app
+    }
+
+    /// Opens Help at page `id`, remembering the tab it was opened from.
+    pub fn open_help(&mut self, id: &str) {
+        if self.tab != Tab::Help {
+            self.help.came_from = Some(self.tab);
+        }
+        if let Some(i) = self.help.index_of(id) {
+            self.help.page = i;
+        }
+        self.tab = Tab::Help;
+        self.request_help_images();
+    }
+
+    /// F1 and the Help button: from a working tab, open the page that
+    /// explains it; from Help, go back to that tab.
+    pub fn toggle_help(&mut self) {
+        if self.tab == Tab::Help {
+            self.tab = self.help.came_from.take().unwrap_or(Tab::Trend);
+            return;
+        }
+        let feedforward = self.tab == Tab::Tune && self.selected_state().is_some_and(|s| s.ff_view);
+        let id = if feedforward {
+            "feedforward"
+        } else {
+            self.tab.help_page()
+        };
+        self.open_help(id);
+    }
+
+    /// Asks the I/O worker to decode the pictures of the page shown that
+    /// have not been asked for yet.
+    pub fn request_help_images(&mut self) {
+        let Some(page) = self.help.pages.get(self.help.page) else {
+            return;
+        };
+        let names: Vec<String> = help_doc::images_of(&page.blocks)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        for name in names {
+            if self.help.images.contains_key(&name) {
+                continue;
+            }
+            match help_doc::image_bytes(&name) {
+                Some(bytes) => {
+                    self.help.images.insert(name.clone(), HelpImage::Waiting);
+                    let _ = self.io.tx.send(IoCmd::DecodePng { name, bytes });
+                }
+                None => {
+                    self.help
+                        .images
+                        .insert(name, HelpImage::Failed("not in the program".into()));
+                }
+            }
+        }
     }
 
     /// Adds a status message (also logged).
@@ -1751,6 +1916,16 @@ impl App {
                     Ok(None) => {}
                     Err(e) => self.note(e, true),
                 },
+                IoEvent::Image { name, result } => {
+                    let state = match result {
+                        Ok(d) => HelpImage::Decoded(egui::ColorImage::from_rgba_unmultiplied(
+                            [d.width, d.height],
+                            &d.rgba,
+                        )),
+                        Err(e) => HelpImage::Failed(e),
+                    };
+                    self.help.images.insert(name, state);
+                }
                 IoEvent::Error(e) => self.note(e, true),
             }
         }
@@ -2063,6 +2238,11 @@ impl App {
                 self.tab = t;
             }
         }
+        if pressed(Modifiers::NONE, Key::F1)
+            || (pressed(Modifiers::NONE, Key::Num8) && self.tab != Tab::Help)
+        {
+            self.toggle_help();
+        }
         if pressed(Modifiers::NONE, Key::Escape) {
             self.dialogs.source = false;
             self.dialogs.about = false;
@@ -2091,30 +2271,67 @@ impl App {
         if self.bench.is_some() {
             self.bench_step(ctx);
         }
-        if let Some((path, after, sent)) = self.screenshot.clone()
-            && !sent
+        let ready = self.screenshot_ready();
+        let elapsed = self.started.elapsed().as_secs_f64();
+        if let Some(plan) = self.screenshot.as_mut()
+            && !plan.sent
         {
-            if self.started.elapsed().as_secs_f64() >= after {
+            if ready && plan.ready_at.is_none() {
+                plan.ready_at = Some(Instant::now());
+            }
+            let settled = plan.ready_at.is_some_and(|t| t.elapsed() >= SHOT_SETTLE);
+            if settled && elapsed >= plan.after {
+                plan.sent = true;
+                let path = plan.path.clone();
                 let io = self.io.tx.clone();
                 let ctx2 = ctx.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                     egui::ScreenshotCallback::new(move |img| {
                         let rgba = img.as_raw().to_vec();
                         let [width, height] = img.resolution();
-                        let _ = io.send(IoCmd::WriteBmp {
-                            path,
-                            width,
-                            height,
-                            rgba,
+                        let png = path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                        let _ = io.send(if png {
+                            IoCmd::WritePng {
+                                path,
+                                width,
+                                height,
+                                rgba,
+                            }
+                        } else {
+                            IoCmd::WriteBmp {
+                                path,
+                                width,
+                                height,
+                                rgba,
+                            }
                         });
                         ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
                     }),
                 ));
-                if let Some(s) = self.screenshot.as_mut() {
-                    s.2 = true;
-                }
+            } else if elapsed >= plan.timeout {
+                plan.sent = true;
+                tracing::error!(
+                    "screenshot: the demo or the data was not ready after {:.0} s",
+                    plan.timeout
+                );
+                SCREENSHOT_TIMED_OUT.store(true, std::sync::atomic::Ordering::SeqCst);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// Whether what a screenshot is meant to show is on the screen: the
+    /// demo has finished, or the source has delivered data, or there is no
+    /// source to wait for.
+    fn screenshot_ready(&self) -> bool {
+        match self.demo {
+            Some(DemoStep::Done) => true,
+            Some(_) => false,
+            None if self.active.is_some() => self.info().is_some() && self.store.len() >= 20,
+            None => true,
         }
     }
 

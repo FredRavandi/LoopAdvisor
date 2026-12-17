@@ -2,7 +2,6 @@
 //! report will contain, and the files written. Writing happens on the I/O
 //! worker; the tab only asks for it.
 
-use super::help::{self, Topic};
 use super::tune::banner;
 use super::{BAD, GOOD, WARN};
 use crate::app::App;
@@ -11,7 +10,6 @@ use egui::RichText;
 /// Draws the tab.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     banner(ui);
-    help::show(ui, Topic::Report);
     let Some(cfg) = app.selected_config().cloned() else {
         ui.label("Open a source and select a loop first.");
         return;
@@ -60,13 +58,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(RichText::new(format!("Left out: {name} (not available yet)")).weak());
             }
         }
-        ui.label(
-            RichText::new(
-                "Parts that are missing are left out and the report says so. Run the Health \
-                 checks, identify a model and tune first for a complete report.",
-            )
-            .weak(),
-        );
+        ui.label(RichText::new("Missing parts are left out, and the report says so.").weak());
         ui.add_space(4.0);
         ui.label(RichText::new("Notes").strong());
         ui.add(

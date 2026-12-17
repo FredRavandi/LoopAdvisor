@@ -1,0 +1,16 @@
+# The Help pages in order: id | title. Each id is a file in this folder.
+overview | What LoopAdvisor does
+first-steps | First steps
+data | Opening data and connecting
+trend | Trend tab
+health | Health tab
+test | Test tab
+model | Model tab
+tune | Tune tab
+feedforward | Feedforward (Tune tab)
+verify | Verify tab
+report | Report tab and the analysis file
+settings | Settings and keyboard shortcuts
+troubleshooting | Troubleshooting
+cli | Command-line tool
+glossary | Glossary

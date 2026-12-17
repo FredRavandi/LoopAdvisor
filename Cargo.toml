@@ -38,6 +38,10 @@ egui = "0.38.1"
 egui_plot = "0.39.0"
 # Native file dialog, Windows only (see lt-gui/Cargo.toml).
 rfd = { version = "0.18", default-features = false }
+# Help screenshots (M7): PNG decode for the Help tab and PNG encode for the
+# screenshot option. Added with the user's approval 2026-12-17. Already in
+# Cargo.lock through eframe's icon loading.
+png = "0.18"
 # XLSX report (M5). On the CLAUDE.md approved list; added with the user's approval 2026-12-16.
 rust_xlsxwriter = { version = "0.106", default-features = false }
 

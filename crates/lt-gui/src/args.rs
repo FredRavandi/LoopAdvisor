@@ -22,6 +22,19 @@ pub enum StartTab {
     Report,
     /// The feedforward view of the Tune tab.
     Feedforward,
+    /// Help.
+    Help,
+}
+
+/// A dialog to open at start-up (for screenshots).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartDialog {
+    /// The Open dialog.
+    Open,
+    /// The Connect dialog.
+    Connect,
+    /// The Settings dialog.
+    Settings,
 }
 
 /// Parsed options.
@@ -50,10 +63,17 @@ pub struct Args {
     pub no_packing: bool,
     /// Start on this tab.
     pub tab: StartTab,
-    /// Save a screenshot (BMP) and exit.
+    /// Save a screenshot and exit: PNG if the name ends in `.png`, otherwise BMP.
     pub screenshot: Option<PathBuf>,
-    /// Seconds after start for the screenshot.
+    /// Least seconds after start before the screenshot.
     pub screenshot_after: f64,
+    /// Seconds after which a screenshot that is still waiting for the
+    /// demo or the data gives up and the program exits with an error.
+    pub screenshot_timeout: f64,
+    /// Open this dialog at start-up.
+    pub dialog: Option<StartDialog>,
+    /// With `--tab help`, the page to open (a page id).
+    pub help_page: Option<String>,
     /// Print help and exit.
     pub help: bool,
     /// Print the version and exit.
@@ -76,12 +96,17 @@ Usage: loopadvisor [options]
   --tags KIND:TAG,...    loops for --connect (KIND is PID, PIDE, PPID, P_PIDE)
   --map FILE.toml        tag-map file for --connect
   --no-packing           one tag per request for --connect
-  --tab trend|model|tune|health|test|verify|report|feedforward
+  --tab trend|model|tune|health|test|verify|report|feedforward|help
                          start on this tab
   --software-render      draw with the CPU adapter (WARP) instead of the GPU
   --bench SECONDS        run the frame-time benchmark, write the result, exit
-  --screenshot PATH      save a BMP screenshot and exit
-  --screenshot-after S   seconds before the screenshot (default 3)
+  --screenshot PATH      save a screenshot (PNG if the name ends in .png, else BMP)
+                         once the demo has finished or the data has arrived, and
+                         exit; it exits with an error if that takes too long
+  --dialog open|connect|settings   open this dialog at start-up
+  --help-page ID         with --tab help, open this page (for example verify)
+  --screenshot-after S   least seconds before the screenshot (default 3)
+  --screenshot-timeout S give up after S seconds (default 120)
   --version              print the version
   --help                 print this help
 ";
@@ -90,6 +115,7 @@ Usage: loopadvisor [options]
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut out = Args {
         screenshot_after: 3.0,
+        screenshot_timeout: 120.0,
         ..Args::default()
     };
     let mut it = args.into_iter();
@@ -118,6 +144,25 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 }
                 out.bench = Some(s);
             }
+            "--screenshot-timeout" => {
+                let v = value("--screenshot-timeout")?;
+                out.screenshot_timeout = v
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .ok_or_else(|| {
+                        format!("--screenshot-timeout: '{v}' is not a number of seconds")
+                    })?;
+            }
+            "--help-page" => out.help_page = Some(value("--help-page")?),
+            "--dialog" => {
+                out.dialog = Some(match value("--dialog")?.as_str() {
+                    "open" => StartDialog::Open,
+                    "connect" => StartDialog::Connect,
+                    "settings" => StartDialog::Settings,
+                    other => return Err(format!("--dialog: unknown dialog '{other}'")),
+                });
+            }
             "--screenshot-after" => {
                 let v = value("--screenshot-after")?;
                 out.screenshot_after = v
@@ -138,6 +183,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     "verify" => StartTab::Verify,
                     "report" => StartTab::Report,
                     "feedforward" => StartTab::Feedforward,
+                    "help" => StartTab::Help,
                     other => return Err(format!("--tab: unknown tab '{other}'")),
                 }
             }
@@ -192,6 +238,7 @@ mod tests {
             p("").unwrap()
                 == Args {
                     screenshot_after: 3.0,
+                    screenshot_timeout: 120.0,
                     ..Args::default()
                 }
         );
@@ -205,6 +252,24 @@ mod tests {
         assert_eq!(p("--tab verify").unwrap().tab, StartTab::Verify);
         assert_eq!(p("--tab report").unwrap().tab, StartTab::Report);
         assert_eq!(p("--tab feedforward").unwrap().tab, StartTab::Feedforward);
+        assert_eq!(p("--tab help").unwrap().tab, StartTab::Help);
+        assert_eq!(
+            p("--dialog connect").unwrap().dialog,
+            Some(StartDialog::Connect)
+        );
+        assert!(p("--dialog nonsense").is_err());
+        assert_eq!(
+            p("--tab help --help-page verify")
+                .unwrap()
+                .help_page
+                .as_deref(),
+            Some("verify")
+        );
+        assert!(p("--screenshot-timeout 0").is_err());
+        assert_eq!(
+            p("--screenshot-timeout 30").unwrap().screenshot_timeout,
+            30.0
+        );
         assert!(p("--frobnicate").is_err());
         assert!(p("--scenario a --replay b.csv").is_err());
     }

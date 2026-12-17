@@ -92,6 +92,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
             Tab::Test => test::show(app, ui),
             Tab::Verify => verify::show(app, ui),
             Tab::Report => report::show(app, ui),
+            Tab::Help => help::show(app, ui),
         }
     });
     let ctx = ui.ctx().clone();
@@ -271,7 +272,7 @@ fn tab_bar(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         for (i, (tab, name, note)) in Tab::ALL.iter().enumerate() {
             let enabled = note.is_none();
-            let text = if i < 7 {
+            let text = if i < 8 {
                 format!("{name}  {}", i + 1)
             } else {
                 (*name).to_owned()
@@ -285,7 +286,14 @@ fn tab_bar(app: &mut App, ui: &mut egui::Ui) {
                 None => r,
             };
             if r.clicked() {
-                app.tab = *tab;
+                if *tab == Tab::Help {
+                    // From a working tab, the page that explains it.
+                    if app.tab != Tab::Help {
+                        app.toggle_help();
+                    }
+                } else {
+                    app.tab = *tab;
+                }
             }
         }
         if let Some(cfg) = app.selected_config() {
@@ -309,6 +317,16 @@ fn tab_bar(app: &mut App, ui: &mut egui::Ui) {
                     .on_hover_text(cfg.provenance.source.clone());
             }
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (text, tip) = if app.tab == Tab::Help {
+                ("Back", "Return to the tab you came from (F1)")
+            } else {
+                ("? Help on this tab", "Open the Help page for this tab (F1)")
+            };
+            if ui.button(text).on_hover_text(tip).clicked() {
+                app.toggle_help();
+            }
+        });
     });
 }
 

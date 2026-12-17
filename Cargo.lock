@@ -1397,6 +1397,7 @@ dependencies = [
  "lt-report",
  "lt-sim",
  "lt-tuning",
+ "png",
  "rfd",
  "serde",
  "serde_json",

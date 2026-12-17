@@ -391,7 +391,7 @@ Validate the defaults in M1 against simulation and the robustness limits in §13
   - **Tune:** rule selector, Slow/Medium/Fast presets plus slider, current vs proposed table in exact Logix fields, simulated SP and load responses, metrics, robustness envelope, and a "Why?" panel with the formula and reference for each number.
   - **Verify:** predicted vs actual response and verdict.
   - **Report:** preview and export.
-  - **Help (M7):** all help text, with screenshots and click paths. It replaces the explanatory text on the other tabs. Where it sits (a tab in the row, or a button and F1) is decided in the M7 plan.
+  - **Help (M7):** all help text, with screenshots and click paths. It replaces the explanatory text on the other tabs. It is an eighth tab, with a "? Help on this tab" button on each working tab and F1 (DECISIONS D-049).
 - Dark and light themes, high-DPI support, keyboard shortcuts, and a toggle between EU and % units.
 - The advisory disclaimer is visible on Tune, Verify and Report.
 - `loopadvisor-cli` provides headless replay, batch diagnostics and report generation, for CI and offline studies.

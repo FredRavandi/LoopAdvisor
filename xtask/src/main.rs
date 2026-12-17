@@ -8,12 +8,16 @@
 //! cargo xtask ab-server             builds the loopback-only ab_server test server
 //! cargo xtask ci                    every check in CLAUDE.md §4, stops at the first failure
 //! cargo xtask release               release build, dist/ with SHA-256 files, optional signing
+//! cargo xtask screenshots [NAME..]  makes the pictures of the Help pages (release GUI, neutral home)
+//! cargo xtask guide                 writes docs/USER_GUIDE.md from the Help pages
 //! ```
 
 mod abserver;
+mod guide;
 mod nonblocking;
 mod readonly;
 mod release;
+mod screenshots;
 mod unsafety;
 
 use std::path::{Path, PathBuf};
@@ -190,7 +194,9 @@ fn ci() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let task = std::env::args().nth(1).unwrap_or_default();
+    let mut args = std::env::args().skip(1);
+    let task = args.next().unwrap_or_default();
+    let rest: Vec<String> = args.collect();
     let result = match task.as_str() {
         "check-readonly" => check_readonly(),
         "deny-fixture" => deny_fixture(),
@@ -198,6 +204,8 @@ fn main() -> ExitCode {
         "check-unsafe" => check_unsafe(),
         "ab-server" => ab_server(),
         "ci" => ci(),
+        "screenshots" => screenshots::run(&workspace_root(), &rest),
+        "guide" => guide::run(&workspace_root()),
         "release" => release::run(&workspace_root(), || {
             check_readonly()?;
             check_unsafe()
@@ -205,7 +213,7 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: cargo xtask <check-readonly | check-unsafe | deny-fixture | \
-                 check-ui-nonblocking | ab-server | ci | release>"
+                 check-ui-nonblocking | ab-server | ci | release | screenshots | guide>"
             );
             return ExitCode::from(2);
         }

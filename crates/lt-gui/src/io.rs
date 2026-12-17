@@ -81,6 +81,25 @@ pub enum IoCmd {
         /// RGBA bytes, row-major from the top.
         rgba: Vec<u8>,
     },
+    /// Write an RGBA image as a PNG (24-bit colour; the alpha channel is
+    /// dropped). Used for the Help screenshots.
+    WritePng {
+        /// Path.
+        path: PathBuf,
+        /// Width in pixels.
+        width: usize,
+        /// Height in pixels.
+        height: usize,
+        /// RGBA bytes, row-major from the top.
+        rgba: Vec<u8>,
+    },
+    /// Decode a PNG that is compiled into the program ([`IoEvent::Image`]).
+    DecodePng {
+        /// The image name.
+        name: String,
+        /// The PNG bytes.
+        bytes: &'static [u8],
+    },
     /// Build and write a report ([`IoEvent::Report`]). The files are logged
     /// as exports in the audit log at `audit`, with their SHA-256.
     Report {
@@ -121,8 +140,90 @@ pub enum IoEvent {
         /// The contents, or why they cannot be used.
         file: Result<Option<Box<AnalysisFile>>, String>,
     },
+    /// An image was decoded, or why it was not.
+    Image {
+        /// The image name.
+        name: String,
+        /// RGBA pixels, or the reason.
+        result: Result<DecodedImage, String>,
+    },
     /// Something failed.
     Error(String),
+}
+
+/// A decoded picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    /// Width in pixels.
+    pub width: usize,
+    /// Height in pixels.
+    pub height: usize,
+    /// RGBA bytes, row-major from the top.
+    pub rgba: Vec<u8>,
+}
+
+/// Encodes RGBA pixels as a 24-bit PNG.
+pub fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if rgba.len() != width * height * 4 {
+        return Err(format!(
+            "{} bytes for a {width} x {height} picture",
+            rgba.len()
+        ));
+    }
+    let rgb: Vec<u8> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let (w, h) = (
+        u32::try_from(width).map_err(|e| e.to_string())?,
+        u32::try_from(height).map_err(|e| e.to_string())?,
+    );
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::High);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Decodes a PNG of any colour type to 8-bit RGBA.
+pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage, String> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = dec.read_info().map_err(|e| e.to_string())?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or("the picture is too large")?;
+    let mut buf = vec![0u8; size];
+    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
+    let data = &buf[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|g| [*g, *g, *g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        png::ColorType::Indexed => return Err("an indexed picture was not expanded".into()),
+    };
+    Ok(DecodedImage {
+        width: info.width as usize,
+        height: info.height as usize,
+        rgba,
+    })
 }
 
 /// The UI's side of the I/O worker.
@@ -414,6 +515,28 @@ fn run(
                     Err(e) => report(IoEvent::Error(e)),
                 }
             }
+            IoCmd::WritePng {
+                path,
+                width,
+                height,
+                rgba,
+            } => {
+                let res = encode_png(width, height, &rgba).and_then(|bytes| {
+                    ensure_parent(&path)?;
+                    std::fs::write(&path, bytes)
+                        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+                });
+                match res {
+                    Ok(()) => report(IoEvent::Wrote(path)),
+                    Err(e) => report(IoEvent::Error(e)),
+                }
+            }
+            IoCmd::DecodePng { name, bytes } => {
+                report(IoEvent::Image {
+                    result: decode_png(bytes),
+                    name,
+                });
+            }
             IoCmd::Report {
                 mut job,
                 audit: audit_to,
@@ -584,5 +707,30 @@ mod tests {
         io.tx.send(IoCmd::Shutdown).unwrap();
         thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod png_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_survives_encoding_and_decoding() {
+        let (w, h) = (5usize, 3usize);
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| [(i * 17) as u8, (255 - i * 9) as u8, (i * 3) as u8, 255])
+            .collect();
+        let bytes = encode_png(w, h, &rgba).unwrap();
+        assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G']);
+        let back = decode_png(&bytes).unwrap();
+        assert_eq!((back.width, back.height), (w, h));
+        assert_eq!(back.rgba, rgba);
+    }
+
+    #[test]
+    fn bad_input_is_an_error_not_a_panic() {
+        assert!(decode_png(b"not a picture").is_err());
+        assert!(decode_png(&[]).is_err());
+        assert!(encode_png(2, 2, &[0; 3]).is_err());
     }
 }

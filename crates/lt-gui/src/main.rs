@@ -15,6 +15,7 @@ mod analysis;
 mod app;
 mod args;
 mod files;
+mod help_doc;
 mod io;
 mod live;
 mod plot;
@@ -188,6 +189,13 @@ fn main() -> ExitCode {
     // Let the I/O worker finish queued writes (spool, screenshot, bench).
     let _ = io_tx.send(io::IoCmd::Shutdown);
     let _ = io_thread.join();
+    if app::SCREENSHOT_TIMED_OUT.load(std::sync::atomic::Ordering::SeqCst) {
+        // No message box: a screenshot run has nobody to press OK.
+        eprintln!(
+            "loopadvisor: the screenshot gave up: the demo or the data was not ready in time"
+        );
+        return ExitCode::FAILURE;
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

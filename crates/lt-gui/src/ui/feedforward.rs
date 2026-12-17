@@ -51,13 +51,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, dvs: &[DvCandidate], gated: bool) 
     egui::CentralPanel::default().show(ui, |ui| match &result {
         Some(f) => plots(ui, f),
         None => {
-            ui.label(
-                RichText::new(
-                    "Choose the disturbance and press Design. The plots show the recorded data \
-                     and a simulated step in the disturbance, with and without feedforward.",
-                )
-                .weak(),
-            );
+            ui.label(RichText::new("Choose the disturbance and press Design feedforward.").weak());
         }
     });
     if let Some(c) = act.pick {
