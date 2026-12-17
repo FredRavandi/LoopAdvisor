@@ -29,6 +29,9 @@ pub struct SavedModel {
     pub model: ProcessModel,
     /// Where it came from.
     pub source: String,
+    /// The source-time window it was identified from, if it was identified.
+    #[serde(default)]
+    pub window: Option<(f64, f64)>,
 }
 
 /// Everything saved for one loop.
@@ -73,6 +76,13 @@ pub struct LoopAnalysis {
     pub applied: Option<AppliedRecord>,
     /// Engineer's notes for the report.
     pub notes: String,
+    /// Feedforward: the measured disturbance, as a column name
+    /// (`<loop>.<signal>`).
+    pub ff_dv: Option<String>,
+    /// Feedforward: span of the disturbance, in its own units.
+    pub ff_span: [f64; 2],
+    /// Feedforward: unit label of the disturbance.
+    pub ff_unit: String,
 }
 
 impl Default for LoopAnalysis {
@@ -97,6 +107,9 @@ impl Default for LoopAnalysis {
             before: None,
             applied: None,
             notes: String::new(),
+            ff_dv: None,
+            ff_span: [0.0, 100.0],
+            ff_unit: "%".into(),
         }
     }
 }
@@ -206,6 +219,7 @@ mod tests {
                 model: Some(SavedModel {
                     model: model(),
                     source: "FOPDT identified in closed loop".into(),
+                    window: Some((100.0, 900.5)),
                 }),
                 choice: "rule".into(),
                 rule: Some("SIMC PI".into()),

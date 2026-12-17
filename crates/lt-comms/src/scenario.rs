@@ -34,10 +34,18 @@
 //! process output in %, instead of this loop's CV), `events`, `disturbances`,
 //! `measurement`, `valve` (stiction: `{ stiction_pct = 4.0, slip_jump_pct =
 //! 2.0 }`) and `freeze` (PV held, for example `[{ at_s = 100.0, duration_s =
-//! 60.0 }]`). A disturbance of `kind = "loop"` adds another loop's process
+//! 60.0 }]`) and `dv` (a measured disturbance, see below). A disturbance of `kind = "loop"` adds another loop's process
 //! output (deviation from its start, %) times `gain` through a first-order
 //! lag `lag_s`, for interaction studies. At scenario level, `dropouts` lists
 //! periods in which no samples are returned (gaps in the data).
+//!
+//! A loop can have a measured disturbance that reaches the PV through its own
+//! model, for feedforward studies: `dv = { operating_pct = 40.0, process = {
+//! kind = "fopdt", k = 0.8, tau_s = 6.0, theta_s = 3.0 }, signal = [{ kind =
+//! "step", at_s = 200.0, size_pct = 10.0 }], measurement = { noise_sd_pct =
+//! 0.1 } }`. The simulation adds the output of `process` (PV % per DV %) to
+//! the PV, and provides the measured DV as the signal `<loop>.dv`, in % of the
+//! DV span (operating point plus the signal plus measurement noise).
 
 use crate::source::SourceError;
 use lt_core::config::{ControlAction, ControllerSnapshot, InstructionGains, LoopId, LoopKind};
@@ -143,6 +151,21 @@ pub struct SimLoopSpec {
     pub couplings: Vec<Coupling>,
     /// Periods in which the measured PV is held (flatline).
     pub freezes: Vec<Window>,
+    /// A measured disturbance and its path to the PV, if any.
+    pub dv: Option<DvSpec>,
+}
+
+/// A measured disturbance (DV) of a simulated loop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DvSpec {
+    /// Gd: PV (% of PV span) per DV (% of DV span).
+    pub process: ProcessModel,
+    /// Operating point of the DV, % of the DV span.
+    pub operating: Percent,
+    /// The DV as a deviation from its operating point, % of DV span.
+    pub signal: Vec<Disturbance>,
+    /// How the DV is measured (noise, quantisation), % of DV span.
+    pub measurement: MeasurementConfig,
 }
 
 /// A time window.
@@ -252,6 +275,11 @@ const BUILT_IN: &[(&str, &str)] = &[
         include_str!("../scenarios/external-manual.toml"),
     ),
     ("retune", include_str!("../scenarios/retune.toml")),
+    // Feedforward (M6a): a measured disturbance with its own path to the PV.
+    (
+        "ff-disturbance",
+        include_str!("../scenarios/ff-disturbance.toml"),
+    ),
 ];
 
 impl SimScenario {
@@ -369,6 +397,24 @@ struct LoopFile {
     valve: Option<ValveFile>,
     #[serde(default)]
     freeze: Vec<WindowFile>,
+    #[serde(default)]
+    dv: Option<DvFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DvFile {
+    process: ProcessFile,
+    #[serde(default = "default_dv_operating")]
+    operating_pct: f64,
+    #[serde(default)]
+    signal: Vec<DisturbanceFile>,
+    #[serde(default)]
+    measurement: MeasurementFile,
+}
+
+fn default_dv_operating() -> f64 {
+    40.0
 }
 
 fn percent_span() -> [f64; 2] {
@@ -568,6 +614,89 @@ struct MeasurementFile {
     sensor_lag_s: f64,
     #[serde(default)]
     quantum_pct: f64,
+}
+
+impl MeasurementFile {
+    fn to_config(&self, what: &str) -> Result<MeasurementConfig, String> {
+        Ok(MeasurementConfig {
+            noise_sd: Percent::new(non_negative(
+                self.noise_sd_pct,
+                &format!("{what}.noise_sd_pct"),
+            )?),
+            noise_tau: Seconds::new(non_negative(
+                self.noise_tau_s,
+                &format!("{what}.noise_tau_s"),
+            )?),
+            sensor_lag: Seconds::new(non_negative(
+                self.sensor_lag_s,
+                &format!("{what}.sensor_lag_s"),
+            )?),
+            quantum: Percent::new(non_negative(
+                self.quantum_pct,
+                &format!("{what}.quantum_pct"),
+            )?),
+            seed: 0,
+        })
+    }
+}
+
+impl DvFile {
+    fn validate(&self) -> Result<DvSpec, String> {
+        let operating = finite(self.operating_pct, "dv.operating_pct")?;
+        if !(0.0..=100.0).contains(&operating) {
+            return Err(format!("dv.operating_pct = {operating} must be 0 to 100"));
+        }
+        let mut signal = Vec::new();
+        for (k, d) in self.signal.iter().enumerate() {
+            signal.push(match *d {
+                DisturbanceFile::Step { at_s, size_pct } => Disturbance::Step {
+                    at: Seconds::new(non_negative(at_s, &format!("dv.signal[{k}].at_s"))?),
+                    size: Percent::new(finite(size_pct, &format!("dv.signal[{k}].size_pct"))?),
+                },
+                DisturbanceFile::Ramp {
+                    at_s,
+                    until_s,
+                    rate_pct_per_s,
+                } => {
+                    if until_s <= at_s {
+                        return Err(format!("dv.signal[{k}]: until_s must be after at_s"));
+                    }
+                    Disturbance::Ramp {
+                        at: Seconds::new(non_negative(at_s, &format!("dv.signal[{k}].at_s"))?),
+                        until: Seconds::new(until_s),
+                        rate: PercentPerSecond::new(finite(
+                            rate_pct_per_s,
+                            &format!("dv.signal[{k}].rate_pct_per_s"),
+                        )?),
+                    }
+                }
+                DisturbanceFile::Sine {
+                    amplitude_pct,
+                    period_s,
+                } => Disturbance::Sine {
+                    amplitude: Percent::new(finite(
+                        amplitude_pct,
+                        &format!("dv.signal[{k}].amplitude_pct"),
+                    )?),
+                    period: Seconds::new(positive(period_s, &format!("dv.signal[{k}].period_s"))?),
+                },
+                DisturbanceFile::Loop { .. } => {
+                    return Err(format!(
+                        "dv.signal[{k}]: a measured DV cannot be of kind loop"
+                    ));
+                }
+            });
+        }
+        Ok(DvSpec {
+            process: self
+                .process
+                .validate()
+                .map_err(|e| format!("dv.process: {e}"))?,
+            operating: Percent::new(operating),
+            signal,
+            measurement: self.measurement.to_config("dv.measurement")?,
+        })
+    }
 }
 
 // --- Validation -----------------------------------------------------------
@@ -837,14 +966,8 @@ impl LoopFile {
                 DisturbanceFile::Loop { .. } => continue,
             });
         }
-        let m = &self.measurement;
-        let measurement = MeasurementConfig {
-            noise_sd: Percent::new(non_negative(m.noise_sd_pct, "measurement.noise_sd_pct")?),
-            noise_tau: Seconds::new(non_negative(m.noise_tau_s, "measurement.noise_tau_s")?),
-            sensor_lag: Seconds::new(non_negative(m.sensor_lag_s, "measurement.sensor_lag_s")?),
-            quantum: Percent::new(non_negative(m.quantum_pct, "measurement.quantum_pct")?),
-            seed: 0,
-        };
+        let measurement = self.measurement.to_config("measurement")?;
+        let dv = self.dv.as_ref().map(DvFile::validate).transpose()?;
         let _ = dt;
         let valve = match self.valve {
             Some(v) => {
@@ -885,6 +1008,7 @@ impl LoopFile {
             events,
             disturbances,
             measurement,
+            dv,
         })
     }
 }
@@ -1085,6 +1209,36 @@ initial = { sp = 50.0, cv = 50.0 }
             "{GOOD}events = [{{ at_s = 100.0, gains = {{ form = \"independent\", p = 2.0, i_per_min = 4.0, d_min = 0.0 }} }}]\n"
         );
         assert!(err(&wrong_form).contains("form"), "{}", err(&wrong_form));
+    }
+
+    #[test]
+    fn a_measured_disturbance_is_parsed_and_checked() {
+        let dv = r#"
+[loops.dv]
+operating_pct = 30.0
+process = { kind = "fopdt", k = 0.5, tau_s = 4.0, theta_s = 1.0 }
+signal = [{ kind = "step", at_s = 10.0, size_pct = 5.0 }]
+measurement = { noise_sd_pct = 0.2 }
+"#;
+        let sc = SimScenario::from_toml(&format!("{GOOD}{dv}"), "x", "t").unwrap();
+        let d = sc.loops[0].dv.as_ref().unwrap();
+        assert_eq!(d.operating.get(), 30.0);
+        assert_eq!(d.signal.len(), 1);
+        assert_eq!(d.measurement.noise_sd.get(), 0.2);
+        let e = err(&format!("{GOOD}{}", dv.replace("30.0", "130.0")));
+        assert!(e.contains("operating_pct"), "{e}");
+        let e = err(&format!(
+            "{GOOD}{}",
+            dv.replace(
+                "{ kind = \"step\", at_s = 10.0, size_pct = 5.0 }",
+                "{ kind = \"loop\", from = \"A\", gain = 1.0 }"
+            )
+        ));
+        assert!(e.contains("dv.signal[0]"), "{e}");
+        let e = err(&format!("{GOOD}{}", dv.replace("k = 0.5", "k = 0.0")));
+        assert!(e.contains("dv.process"), "{e}");
+        let built_in = SimScenario::by_name("ff-disturbance").unwrap();
+        assert!(built_in.loops[0].dv.is_some());
     }
 
     #[test]

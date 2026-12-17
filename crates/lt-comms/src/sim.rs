@@ -22,6 +22,10 @@
 //! loop through a first-order lag. While a loop's `freeze` window is open
 //! its PV is held at the last value. Samples that fall in a scenario
 //! `dropouts` window are skipped, which leaves a gap in the time stamps.
+//!
+//! A loop with a measured disturbance (`dv`) adds the output of its Gd model
+//! to y[n] before the measurement, and the measured DV is the extra signal
+//! `dv` (% of the DV span).
 
 use crate::scenario::{SimEvent, SimScenario};
 use crate::source::{ReadOnlySource, SourceError};
@@ -41,6 +45,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Name of the extra signal that carries the load disturbance (% of CV span).
 pub const LOAD_SIGNAL: &str = "load";
 
+/// Name of the extra signal that carries the measured disturbance (% of the
+/// DV span). A loop has it only if its scenario defines a `dv`.
+pub const DV_SIGNAL: &str = "dv";
+
+/// The running measured disturbance of one loop.
+struct DvState {
+    /// Gd, started at rest.
+    process: DiscreteProcess,
+    measurement: Measurement,
+    /// The true deviation applied this period, % of DV span.
+    deviation: f64,
+    /// The measured DV this period, % of DV span.
+    value: f64,
+}
+
 struct SimLoop {
     process: DiscreteProcess,
     controller: Box<dyn Controller + Send>,
@@ -53,6 +72,7 @@ struct SimLoop {
     pv_eu: f64,
     load: f64,
     valve: Option<Valve>,
+    dv: Option<DvState>,
     /// Lag state of each coupling.
     coupling: Vec<f64>,
     y0: f64,
@@ -124,8 +144,24 @@ impl SimSource {
                 Some(v) => Some(Valve::new(v, spec.cv0.get()).map_err(|e| invalid(&spec.id, e))?),
                 None => None,
             };
+            let dv = match &spec.dv {
+                Some(d) => {
+                    let mut mcfg = d.measurement;
+                    mcfg.seed = scenario.seed.wrapping_add(1000 + i as u64);
+                    Some(DvState {
+                        process: DiscreteProcess::new(&d.process, dt, 0.0, 0.0)
+                            .map_err(|e| invalid(&spec.id, e))?,
+                        measurement: Measurement::new(mcfg, dt)
+                            .map_err(|e| invalid(&spec.id, e))?,
+                        deviation: 0.0,
+                        value: d.operating.get(),
+                    })
+                }
+                None => None,
+            };
             loops.push(SimLoop {
                 valve,
+                dv,
                 coupling: vec![0.0; spec.couplings.len()],
                 y0,
                 snapshot: spec.controller,
@@ -187,6 +223,9 @@ impl SimSource {
                     SignalKind::Extra(LOAD_SIGNAL.into()),
                 ));
             }
+            if spec.dv.is_some() {
+                out.push(SignalId::new(&spec.id, SignalKind::Extra(DV_SIGNAL.into())));
+            }
         }
         out
     }
@@ -239,10 +278,14 @@ impl SimSource {
                 .position(|l| l.id == s.loop_id)
                 .ok_or_else(|| SourceError::UnknownSignal(s.clone()))?;
             match &s.kind {
-                SignalKind::Extra(name)
-                    if name != LOAD_SIGNAL || self.scenario.loops[i].disturbances.is_empty() =>
-                {
-                    return Err(SourceError::UnknownSignal(s.clone()));
+                SignalKind::Extra(name) => {
+                    let spec = &self.scenario.loops[i];
+                    let known = (name == LOAD_SIGNAL && !spec.disturbances.is_empty())
+                        || (name == DV_SIGNAL && spec.dv.is_some());
+                    if !known {
+                        return Err(SourceError::UnknownSignal(s.clone()));
+                    }
+                    out.push((i, s.kind.clone()));
                 }
                 _ => out.push((i, s.kind.clone())),
             }
@@ -295,7 +338,12 @@ impl SimSource {
             };
             let l = &mut self.loops[i];
             l.sp = sp;
-            let y = l.process.output();
+            let mut y = l.process.output();
+            if let (Some(d), Some(dv)) = (l.dv.as_mut(), spec.dv.as_ref()) {
+                y += d.process.output();
+                d.deviation = total(&dv.signal, t);
+                d.value = d.measurement.measure(dv.operating.get() + d.deviation);
+            }
             let measured = l.measurement.measure(y);
             let frozen = spec.freezes.iter().any(|w| w.contains(t));
             let pv_pct = if frozen {
@@ -343,6 +391,9 @@ impl SimSource {
                 coupled += *state;
             }
             l.process.step(base + l.load + coupled);
+            if let Some(d) = l.dv.as_mut() {
+                d.process.step(d.deviation);
+            }
         }
     }
 
@@ -353,6 +404,7 @@ impl SimSource {
             SignalKind::Sp => l.sp.get(),
             SignalKind::Cv => l.cv,
             SignalKind::Mode => self.mode(i).code(),
+            SignalKind::Extra(name) if name == DV_SIGNAL => l.dv.as_ref().map_or(0.0, |d| d.value),
             SignalKind::Extra(_) => l.load,
         }
     }
@@ -551,6 +603,101 @@ mod tests {
             assert!((run.cv[k] - cv[k]).abs() < 1e-9, "cv at {k}");
         }
         let _ = PercentPerPercent::new(0.0);
+    }
+
+    #[test]
+    fn a_measured_disturbance_is_a_signal_and_matches_the_m6_closed_loop_simulator() {
+        use lt_sim::feedforward::{DisturbancePath, simulate_with_dv};
+        let mut sc = SimScenario::by_name("ff-disturbance").unwrap();
+        sc.loops[0].measurement = MeasurementConfig::ideal();
+        let dvspec = sc.loops[0].dv.as_mut().unwrap();
+        dvspec.measurement = MeasurementConfig::ideal();
+        let spec = sc.loops[0].clone();
+        let dvspec = spec.dv.clone().unwrap();
+        let id = spec.id.clone();
+        let mut src = SimSource::deterministic(sc.clone()).unwrap();
+        assert!(
+            src.all_signals()
+                .contains(&SignalId::new(&id, SignalKind::Extra(DV_SIGNAL.into())))
+        );
+        let sig = vec![
+            SignalId::new(&id, SignalKind::Pv),
+            SignalId::new(&id, SignalKind::Cv),
+            SignalId::new(&id, SignalKind::Extra(DV_SIGNAL.into())),
+        ];
+        let n = 2800; // 1400 s: the first DV step at 1200 s and its response
+        let samples: Vec<Sample> = (0..n).map(|_| src.read_samples(&sig).unwrap()).collect();
+        let dv = series(&samples, "FIC210", SignalKind::Extra(DV_SIGNAL.into()));
+        // The DV is its operating point (40 %), then 50 % from 1200 s on.
+        assert_eq!(dv[100], 40.0);
+        assert_eq!(dv[2399], 40.0);
+        assert_eq!(dv[2400], 50.0);
+        // Same model, controller and DV in the plain closed-loop simulator.
+        let y0 = spec.pv_span.to_percent(spec.sp0);
+        let scenario = Scenario {
+            duration: sc.dt * (n - 1) as f64,
+            y0,
+            u0: spec.cv0,
+            sp_changes: [(100.0, 55.0), (400.0, 50.0), (700.0, 55.0), (1000.0, 50.0)]
+                .iter()
+                .map(|&(t, v)| (Seconds::new(t), Percent::new(v)))
+                .collect(),
+            disturbances: Vec::new(),
+            measurement: MeasurementConfig::ideal(),
+        };
+        let mut c = emulator(
+            spec.instruction,
+            &spec.controller,
+            spec.action,
+            sc.dt,
+            spec.cv0,
+        )
+        .unwrap();
+        c.initialise(y0.get(), y0.get(), spec.cv0.get());
+        let path = DisturbancePath {
+            model: dvspec.process,
+            dv: dvspec.signal.clone(),
+        };
+        let run = simulate_with_dv(&spec.process, c.as_mut(), &scenario, &path, None).unwrap();
+        let pv = series(&samples, "FIC210", SignalKind::Pv);
+        let cv = series(&samples, "FIC210", SignalKind::Cv);
+        for k in 0..n {
+            assert!((run.run.pv[k] - pv[k]).abs() < 1e-9, "pv at {k}");
+            assert!((run.run.cv[k] - cv[k]).abs() < 1e-9, "cv at {k}");
+        }
+        // The disturbance moved the PV.
+        let peak = pv[2400..]
+            .iter()
+            .map(|v| (v - 50.0).abs())
+            .fold(0.0, f64::max);
+        assert!(peak > 1.0, "peak {peak}");
+    }
+
+    #[test]
+    fn a_loop_without_a_measured_disturbance_has_no_dv_signal() {
+        let sc = SimScenario::fopdt_basic().unwrap();
+        let id = sc.loops[0].id.clone();
+        let mut src = SimSource::deterministic(sc).unwrap();
+        let sig = SignalId::new(&id, SignalKind::Extra(DV_SIGNAL.into()));
+        assert!(matches!(
+            src.read_samples(&[sig]),
+            Err(SourceError::UnknownSignal(_))
+        ));
+    }
+
+    #[test]
+    fn the_measured_dv_carries_its_noise_but_not_into_the_pv() {
+        let sc = SimScenario::by_name("ff-disturbance").unwrap();
+        let id = sc.loops[0].id.clone();
+        let mut src = SimSource::deterministic(sc).unwrap();
+        let sig = vec![SignalId::new(&id, SignalKind::Extra(DV_SIGNAL.into()))];
+        let v: Vec<f64> = (0..400)
+            .map(|_| src.read_samples(&sig).unwrap().get(&sig[0]).unwrap())
+            .collect();
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / v.len() as f64).sqrt();
+        assert!((mean - 40.0).abs() < 0.05, "mean {mean}");
+        assert!((sd - 0.1).abs() < 0.03, "sd {sd}");
     }
 
     #[test]

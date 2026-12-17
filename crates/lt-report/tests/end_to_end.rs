@@ -191,6 +191,7 @@ fn record_identify_tune_change_verify_report() {
         before: Some(&before),
         applied: Some(&applied),
         verify: Some(&vout),
+        feedforward: None,
         notes: "Retuned after a <b>review</b>.".into(),
     });
     let n = rec.before.t.len();

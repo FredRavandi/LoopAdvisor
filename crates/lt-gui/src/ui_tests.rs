@@ -100,6 +100,7 @@ fn badge_and_disclaimer_are_on_every_tab() {
                 theta: Seconds::new(2.0),
             },
             source: "test".into(),
+            window: None,
         });
         st.choice = ChoiceKind::Medium;
     }
@@ -138,6 +139,7 @@ fn tune_screen(
         st.model = Some(ModelChoice {
             model,
             source: "test".into(),
+            window: None,
         });
     }
     app.tab = Tab::Tune;
@@ -218,6 +220,7 @@ fn tune_warns_when_the_outer_loop_is_tuned_before_the_inner_one() {
             theta: Seconds::new(3.0),
         },
         source: "test".into(),
+        window: None,
     });
     let text = frame(&ctx, &mut app);
     assert!(!text.contains("Tune the inner loop first"), "{text}");
@@ -465,6 +468,7 @@ fn a_gain_change_is_detected_verified_and_reported() {
                 theta: Seconds::new(2.0),
             },
             source: "test".into(),
+            window: None,
         });
         st.y0 = 50.0;
         st.u0 = 50.0;
@@ -600,4 +604,81 @@ fn the_analysis_file_is_saved_next_to_the_session_and_restored_on_open() {
     assert_eq!(st.manual, [3.0, 20.0, 0.0]);
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_feedforward_view_needs_a_measured_disturbance_and_gives_a_design() {
+    let ctx = egui::Context::default();
+    let model = || ProcessModel::Fopdt {
+        k: PercentPerPercent::new(1.0),
+        tau: Seconds::new(10.0),
+        theta: Seconds::new(2.0),
+    };
+
+    // No disturbance in the data: no feedforward choice on the Tune tab.
+    let mut app = self::app();
+    let text = tune_screen(&ctx, &mut app, "clean-flow", 3600.0, model());
+    assert!(!text.contains("Feedback gains"), "{text}");
+    app.shutdown();
+
+    // With one, the view appears; the design needs a choice of signal.
+    let mut app = self::app();
+    let text = tune_screen(&ctx, &mut app, "ff-disturbance", 3700.0, model());
+    assert!(text.contains("Feedback gains") && text.contains("Feedforward"));
+    let cfg = app.selected_config().cloned().unwrap();
+    let cands = app.dv_candidates(&cfg);
+    assert_eq!(cands.len(), 1, "{cands:?}");
+    assert_eq!(cands[0].id.to_string(), "FIC210.dv");
+    app.request_feedforward();
+    assert!(
+        app.selected_state().unwrap().ff_error.is_some(),
+        "no disturbance chosen yet"
+    );
+    app.set_dv(&cands[0]);
+    app.selected_state().unwrap().ff_view = true;
+    app.request_feedforward();
+    until(&ctx, &mut app, "the feedforward design", |a| {
+        a.loops
+            .values()
+            .any(|s| s.ff.is_some() || s.ff_error.is_some())
+    });
+    let st = app.selected_state().unwrap();
+    assert!(st.ff_error.is_none(), "{:?}", st.ff_error);
+    let g = st.ff.as_ref().unwrap().design.gain.get();
+    assert!((g + 0.8).abs() < 0.2, "gain {g}");
+    let st = app.selected_state().unwrap();
+    assert!(
+        st.ff
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .any(|s| s.contains("Inp_FF"))
+    );
+    let text = frame(&ctx, &mut app);
+    for needle in ["Gain Kff", "Lead", "Lag", "What to build", "CONFIDENCE"] {
+        assert!(text.contains(needle), "missing '{needle}':\n{text}");
+    }
+    // The Tune tab banner and the status bar, nothing more.
+    assert_eq!(text.matches(DISCLAIMER).count(), 2);
+
+    // A design is for the model it was made with: another model hides it and
+    // keeps it out of the report; the same model brings it back.
+    let original = app.selected_state().unwrap().model.clone();
+    app.selected_state().unwrap().model = Some(ModelChoice {
+        model: ProcessModel::Fopdt {
+            k: PercentPerPercent::new(1.0),
+            tau: Seconds::new(20.0),
+            theta: Seconds::new(2.0),
+        },
+        source: "changed".into(),
+        window: None,
+    });
+    assert!(app.selected_state().unwrap().ff_fresh().is_none());
+    let text = frame(&ctx, &mut app);
+    assert!(text.contains("Design again"), "{text}");
+    assert!(!text.contains("Gain Kff"), "{text}");
+    app.selected_state().unwrap().model = original;
+    assert!(app.selected_state().unwrap().ff_fresh().is_some());
+    app.shutdown();
 }

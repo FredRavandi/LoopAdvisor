@@ -49,6 +49,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .loop_health(&cfg.id)
         .is_some_and(|h| super::health::gate_banner(ui, h));
     let mut changed = false;
+    let dvs = app.dv_candidates(&cfg);
     let Some(st) = app.selected_state() else {
         return;
     };
@@ -77,6 +78,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     if st.model.is_none() {
         return;
+    }
+
+    // A measured disturbance in the data adds the feedforward view.
+    if dvs.is_empty() {
+        st.ff_view = false;
+    } else {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut st.ff_view, false, "Feedback gains");
+            ui.selectable_value(&mut st.ff_view, true, "Feedforward");
+        });
+        if st.ff_view {
+            super::feedforward::show(app, ui, &dvs, gated);
+            return;
+        }
     }
 
     // Operating point and choice.
@@ -392,6 +407,7 @@ fn model_editor(ui: &mut egui::Ui, model: &mut Option<ModelChoice>) -> bool {
         *model = Some(ModelChoice {
             model: m,
             source: "entered by hand".into(),
+            window: None,
         });
     }
     changed
@@ -678,7 +694,7 @@ fn metrics(ui: &mut egui::Ui, p: &Candidate, c: Option<&Candidate>) {
         });
 }
 
-fn line(name: &str, color: Color32, dt: f64, v: &[f64], dashed: bool) -> Line<'static> {
+pub(super) fn line(name: &str, color: Color32, dt: f64, v: &[f64], dashed: bool) -> Line<'static> {
     let pts: Vec<[f64; 2]> = v
         .iter()
         .enumerate()

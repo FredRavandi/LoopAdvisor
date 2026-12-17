@@ -4,6 +4,7 @@
 pub mod analysis;
 pub mod analysis_file;
 pub mod audit;
+pub mod feedforward;
 pub mod fmt;
 pub mod report;
 pub mod session;

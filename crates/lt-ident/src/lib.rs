@@ -6,6 +6,7 @@
 //! threads, no global state.
 
 pub mod closed_loop;
+pub mod disturbance;
 pub mod error;
 pub mod fit;
 pub mod graphical;

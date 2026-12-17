@@ -7,8 +7,9 @@
 //! and `ui/`).
 
 use crate::analysis::{
-    self, Analysis, AnalysisEvent, DiagJob, DiagLoop, HealthResult, IdentJob, Method, ModelResult,
-    Structure, TuneChoice, TuneJob, TuneResult, VerifyJob, VerifyOutput,
+    self, Analysis, AnalysisEvent, DiagJob, DiagLoop, FeedforwardJob, FeedforwardResult,
+    HealthResult, IdentJob, Method, ModelResult, Structure, TuneChoice, TuneJob, TuneResult,
+    VerifyJob, VerifyOutput,
 };
 use crate::args::{Args, StartTab};
 use crate::files::{self, Detected, FileReply, Pick};
@@ -19,8 +20,9 @@ use crate::worker::{
     self, PlayState, SourceInfo, SourceKind, SourceSpec, Wake, WorkerCmd, WorkerEvent, WorkerHandle,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use lt_core::config::{LoopConfig, LoopId, LoopKind, SignalKind};
+use lt_core::config::{LoopConfig, LoopId, LoopKind, SignalId, SignalKind};
 use lt_core::session::SessionMeta;
+use lt_core::span::EuSpan;
 use lt_core::time::format_utc;
 use lt_core::units::{Eu, Percent, Seconds};
 use lt_report::analysis_file::{self, AnalysisFile};
@@ -30,6 +32,7 @@ use lt_report::verify::{AppliedRecord, BeforeRecord, HowApplied, Window};
 use lt_sim::controller::IdealGains;
 use lt_sim::process::ProcessModel;
 use lt_tuning::envelope::ModelErrors;
+use lt_tuning::feedforward::FeedforwardOptions;
 use lt_tuning::presets;
 use lt_tuning::rules::Rule;
 use std::collections::{HashMap, VecDeque};
@@ -172,6 +175,8 @@ pub struct ModelChoice {
     pub model: ProcessModel,
     /// Where it came from.
     pub source: String,
+    /// The source-time window it was identified from (`None` if typed in).
+    pub window: Option<(f64, f64)>,
 }
 
 /// Per-loop analysis state.
@@ -239,9 +244,49 @@ pub struct LoopState {
     pub verify_error: Option<String>,
     /// Report tab: the engineer's notes.
     pub notes: String,
+    /// Tune tab: show the feedforward view instead of the feedback gains.
+    pub ff_view: bool,
+    /// Feedforward: the measured disturbance chosen.
+    pub ff_dv: Option<SignalId>,
+    /// Feedforward: span of the disturbance in its own units.
+    pub ff_span: [f64; 2],
+    /// Feedforward: unit label of the disturbance.
+    pub ff_unit: String,
+    /// Feedforward: use the A–B selection instead of the recent buffer.
+    pub ff_selection_only: bool,
+    /// Feedforward: running design.
+    pub ff_pending: Option<(u64, Instant)>,
+    /// Feedforward: last design.
+    pub ff: Option<Box<FeedforwardResult>>,
+    /// Feedforward: last error.
+    pub ff_error: Option<String>,
 }
 
+/// A signal that can be the measured disturbance of a loop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DvCandidate {
+    /// The signal.
+    pub id: SignalId,
+    /// Its span, in its own units: the PV span of another loop, or 0 to 100.
+    pub span: [f64; 2],
+    /// Its unit label.
+    pub unit: String,
+}
+
+/// Longest stretch of the trend buffer given to the feedforward advisor,
+/// seconds.
+pub const FF_MAX_S: f64 = 4.0 * 3600.0;
+
 impl LoopState {
+    /// The feedforward design, if it was made for the model and operating
+    /// point now in use. A design for another model is not shown and not
+    /// reported.
+    pub fn ff_fresh(&self) -> Option<&FeedforwardResult> {
+        let f = self.ff.as_deref()?;
+        let m = self.model.as_ref()?;
+        (f.process == m.model && f.y0 == self.y0 && f.u0 == self.u0).then_some(f)
+    }
+
     pub(crate) fn new(cfg: &LoopConfig) -> Self {
         let manual = cfg
             .controller
@@ -283,6 +328,14 @@ impl LoopState {
             verify: None,
             verify_error: None,
             notes: String::new(),
+            ff_view: false,
+            ff_dv: None,
+            ff_span: [0.0, 100.0],
+            ff_unit: "%".into(),
+            ff_selection_only: false,
+            ff_pending: None,
+            ff: None,
+            ff_error: None,
         }
     }
 }
@@ -475,6 +528,8 @@ enum DemoStep {
     WaitChange,
     /// Verify and Report tabs: waiting for the verification.
     WaitVerify,
+    /// Feedforward view: waiting for the design.
+    WaitFeedforward,
     Done,
 }
 
@@ -596,6 +651,7 @@ pub struct App {
     files_rx: Receiver<FileReply>,
     next_job: u64,
     demo: Option<DemoStep>,
+    demo_ff: bool,
     start_tab: Tab,
     bench: Option<Bench>,
     screenshot: Option<(PathBuf, f64, bool)>,
@@ -623,6 +679,7 @@ impl App {
             StartTab::Test => Tab::Test,
             StartTab::Verify => Tab::Verify,
             StartTab::Report => Tab::Report,
+            StartTab::Feedforward => Tab::Tune,
         };
         let window = settings.trend_window_s;
         let mut app = Self {
@@ -648,6 +705,7 @@ impl App {
             files_rx,
             next_job: 1,
             demo: None,
+            demo_ff: args.tab == StartTab::Feedforward,
             start_tab,
             bench: None,
             screenshot: args
@@ -666,7 +724,9 @@ impl App {
         } else if args.demo {
             app.demo = Some(DemoStep::WaitOpen);
             // Verify and Report need a gain change: the `retune` scenario has one.
-            let default = if matches!(start_tab, Tab::Verify | Tab::Report) {
+            let default = if app.demo_ff {
+                "ff-disturbance"
+            } else if matches!(start_tab, Tab::Verify | Tab::Report) {
                 "retune"
             } else {
                 "fopdt-basic"
@@ -929,6 +989,10 @@ impl App {
                     "in open loop"
                 }
             ),
+            window: Some((
+                r.t0,
+                r.t0 + r.dt.get() * r.pv.len().saturating_sub(1) as f64,
+            )),
         });
         st.fit = i;
         self.request_tune();
@@ -1215,6 +1279,118 @@ impl App {
         );
     }
 
+    /// The signals that can be taken as a measured disturbance of `cfg`:
+    /// extra signals of the source and the PV of every other loop.
+    pub fn dv_candidates(&self, cfg: &LoopConfig) -> Vec<DvCandidate> {
+        let Some(info) = self.info() else {
+            return Vec::new();
+        };
+        self.store
+            .columns()
+            .iter()
+            .filter_map(|c| match &c.kind {
+                SignalKind::Extra(_) => Some(DvCandidate {
+                    id: c.clone(),
+                    span: [0.0, 100.0],
+                    unit: "%".into(),
+                }),
+                SignalKind::Pv if c.loop_id != cfg.id => {
+                    let other = info.loops.iter().find(|l| l.id == c.loop_id)?;
+                    Some(DvCandidate {
+                        id: c.clone(),
+                        span: [other.pv_span.lo().get(), other.pv_span.hi().get()],
+                        unit: other.pv_unit.clone().unwrap_or_default(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Chooses the measured disturbance of the selected loop and takes its
+    /// span and unit from the candidate.
+    pub fn set_dv(&mut self, c: &DvCandidate) {
+        if let Some(st) = self.selected_state() {
+            st.ff_dv = Some(c.id.clone());
+            st.ff_span = c.span;
+            st.ff_unit = c.unit.clone();
+            st.ff = None;
+            st.ff_error = None;
+        }
+    }
+
+    /// Designs a feedforward for the selected loop from its model and the
+    /// chosen disturbance, over the last [`FF_MAX_S`] of the buffer or the
+    /// A–B selection.
+    pub fn request_feedforward(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            return;
+        };
+        let Some((a, b)) = self.store.span() else {
+            self.set_ff_error(&cfg, "No data yet.");
+            return;
+        };
+        let st = self.state_of(&cfg).clone();
+        let (Some(model), Some(dv_id)) = (st.model.as_ref().map(|m| m.model), st.ff_dv.clone())
+        else {
+            self.set_ff_error(&cfg, "Choose a model and a measured disturbance first.");
+            return;
+        };
+        let span = match EuSpan::new(Eu::new(st.ff_span[0]), Eu::new(st.ff_span[1])) {
+            Ok(s) => s,
+            Err(_) => {
+                self.set_ff_error(
+                    &cfg,
+                    "The disturbance span must have its low below its high.",
+                );
+                return;
+            }
+        };
+        let Some(col) = self.store.column(&dv_id) else {
+            self.set_ff_error(&cfg, "The chosen disturbance is not in the data.");
+            return;
+        };
+        let (t0, t1) = match (st.ff_selection_only, self.trend.selection()) {
+            (true, Some(sel)) => sel,
+            _ => ((b - FF_MAX_S).max(a), b),
+        };
+        let Some(w) = self.loop_window(&cfg, t0, t1) else {
+            self.set_ff_error(&cfg, "This loop has no PV and CV data.");
+            return;
+        };
+        let dv = self.store.slice(col, self.store.range(t0, t1));
+        let id = self.job_id();
+        self.analysis.feedforward(FeedforwardJob {
+            id,
+            config: cfg.clone(),
+            model,
+            t: w.t,
+            pv: w.pv,
+            cv: w.cv,
+            dv,
+            dv_name: dv_id.to_string(),
+            dv_span: span,
+            dv_unit: (!st.ff_unit.trim().is_empty()).then(|| st.ff_unit.trim().to_owned()),
+            y0: Percent::new(st.y0),
+            u0: Percent::new(st.u0),
+            options: FeedforwardOptions::default(),
+            blocked: self
+                .health
+                .loop_health(&cfg.id)
+                .map(|h| h.gate().iter().map(|g| g.label().to_owned()).collect())
+                .unwrap_or_default(),
+            model_window: st.model.as_ref().and_then(|m| m.window),
+        });
+        if let Some(st) = self.loops.get_mut(&cfg.id) {
+            st.ff_pending = Some((id, Instant::now()));
+            st.ff_error = None;
+        }
+    }
+
+    fn set_ff_error(&mut self, cfg: &LoopConfig, why: &str) {
+        self.state_of(cfg).ff_error = Some(why.into());
+    }
+
     /// Compares the response after the change with the prediction.
     pub fn request_verify(&mut self) {
         let Some(cfg) = self.selected_config().cloned() else {
@@ -1422,6 +1598,7 @@ impl App {
         let stamp = format_utc(SystemTime::now())
             .replace([':', '-'], "")
             .replace('.', "_");
+        let feedforward = st.ff_fresh().cloned();
         let job = ReportJob {
             dir: data_dir.join("reports"),
             base: format!("{}_{stamp}", cfg.id),
@@ -1437,6 +1614,7 @@ impl App {
             before: st.before,
             applied: st.applied,
             verify: st.verify.map(|v| *v),
+            feedforward,
             notes: st.notes,
             data: ReportData {
                 t: w.t,
@@ -1763,6 +1941,31 @@ impl App {
                     }
                 }
             }
+            AnalysisEvent::Feedforward(r) => {
+                let (id, res) = match r {
+                    Ok(f) => (f.id, Ok(f)),
+                    Err((id, e)) => (id, Err(e)),
+                };
+                let Some(st) = self
+                    .loops
+                    .values_mut()
+                    .find(|s| s.ff_pending.is_some_and(|(p, _)| p == id))
+                else {
+                    return;
+                };
+                st.ff_pending = None;
+                match res {
+                    Ok(f) => {
+                        st.ff = Some(f);
+                        st.ff_error = None;
+                    }
+                    Err(e) => st.ff_error = Some(e),
+                }
+                if self.demo == Some(DemoStep::WaitFeedforward) {
+                    self.tab = Tab::Tune;
+                    self.demo = Some(DemoStep::Done);
+                }
+            }
             AnalysisEvent::Tune(r) => {
                 let (id, res) = match r {
                     Ok(t) => (t.id, Ok(t)),
@@ -1780,7 +1983,9 @@ impl App {
                     Err(e) => st.tune_error = Some(e),
                 }
                 if self.demo == Some(DemoStep::WaitTune) {
-                    if matches!(self.start_tab, Tab::Verify | Tab::Report) {
+                    if self.demo_ff {
+                        self.demo_feedforward();
+                    } else if matches!(self.start_tab, Tab::Verify | Tab::Report) {
                         // Store the proposal, then run past the gain change and
                         // the second setpoint step.
                         self.record_before();
@@ -1913,10 +2118,33 @@ impl App {
         }
     }
 
+    /// Feedforward demo: choose the loop's own disturbance signal and design.
+    fn demo_feedforward(&mut self) {
+        let Some(cfg) = self.selected_config().cloned() else {
+            self.demo = Some(DemoStep::Done);
+            return;
+        };
+        let Some(c) = self.dv_candidates(&cfg).into_iter().next() else {
+            self.note("Demo: this scenario has no measured disturbance.", true);
+            self.tab = Tab::Tune;
+            self.demo = Some(DemoStep::Done);
+            return;
+        };
+        self.set_dv(&c);
+        if let Some(st) = self.selected_state() {
+            st.ff_view = true;
+        }
+        self.request_feedforward();
+        self.demo = Some(DemoStep::WaitFeedforward);
+    }
+
     /// Simulated seconds the `--demo` fast-forwards: the stiction and
     /// bicoherence checks need about two hours.
     fn demo_seconds(&self) -> f64 {
-        if matches!(self.start_tab, Tab::Health | Tab::Test) {
+        if self.demo_ff {
+            // `ff-disturbance`: the last step of the disturbance is at 3600 s.
+            3700.0
+        } else if matches!(self.start_tab, Tab::Health | Tab::Test) {
             7200.0
         } else if matches!(self.start_tab, Tab::Verify | Tab::Report) {
             // The `retune` scenario: two setpoint steps before the change.
@@ -1951,6 +2179,9 @@ impl App {
                     self.demo = Some(DemoStep::Done);
                 } else if ff_done && enough {
                     let (a, b) = self.store.span().unwrap_or((0.0, 150.0));
+                    // The model is identified from the data before the
+                    // disturbance first moves (1200 s in `ff-disturbance`).
+                    let b = if self.demo_ff { b.min(a + 1150.0) } else { b };
                     self.trend.cursor_a = Some(a + 5.0);
                     self.trend.cursor_b = Some(b);
                     if let Some(st) = self.selected_state() {
@@ -1983,7 +2214,11 @@ impl App {
                     self.demo = Some(DemoStep::Done);
                 }
             }
-            DemoStep::WaitModel | DemoStep::WaitTune | DemoStep::WaitVerify | DemoStep::Done => {}
+            DemoStep::WaitModel
+            | DemoStep::WaitTune
+            | DemoStep::WaitVerify
+            | DemoStep::WaitFeedforward
+            | DemoStep::Done => {}
         }
     }
 

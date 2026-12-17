@@ -4,8 +4,8 @@
 
 use super::svg::{esc, svg};
 use super::{
-    ADVISORY, AppliedSection, HealthSection, MemberRow, ModelSection, Plot, Recommendation,
-    ReportInput, Row, RuleRow, VerifySection,
+    ADVISORY, AppliedSection, FeedforwardSection, HealthSection, MemberRow, ModelSection, Plot,
+    Recommendation, ReportInput, Row, RuleRow, VerifySection,
 };
 use crate::fmt::{duration, num};
 use lt_core::diag::DiagStatus;
@@ -211,6 +211,28 @@ fn recommendation(r: &Recommendation) -> String {
     o
 }
 
+fn feedforward(f: &FeedforwardSection) -> String {
+    let mut o = format!(
+        "<h2 id=\"feedforward\">Feedforward</h2><p>Measured disturbance: {} (confidence {}).</p>",
+        esc(&f.dv),
+        esc(&f.confidence)
+    );
+    o.push_str(&list(&f.warnings));
+    o.push_str("<h3>Disturbance model</h3>");
+    o.push_str(&kv(&f.model));
+    o.push_str(&plot(&f.fit_plot));
+    o.push_str("<h3>Feedforward to build</h3>");
+    o.push_str(&kv(&f.design));
+    o.push_str("<ol>");
+    for s in &f.steps {
+        o.push_str(&format!("<li>{}</li>", esc(s)));
+    }
+    o.push_str("</ol><h3>Simulated step in the disturbance</h3>");
+    o.push_str(&kv(&f.what_if));
+    o.push_str(&plot(&f.plot));
+    o
+}
+
 fn applied(a: &AppliedSection) -> String {
     format!(
         "<h2 id=\"applied\">Applied gains</h2><p>{} ({}).</p>{}",
@@ -323,6 +345,9 @@ pub fn render(r: &ReportInput) -> String {
     }
     if let Some(rec) = &r.recommendation {
         o.push_str(&recommendation(rec));
+    }
+    if let Some(f) = &r.feedforward {
+        o.push_str(&feedforward(f));
     }
     if let Some(a) = &r.applied {
         o.push_str(&applied(a));

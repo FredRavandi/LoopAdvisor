@@ -2,13 +2,14 @@
 //! formatted here, with its unit, so the renderers only lay text out.
 
 use super::{
-    AppliedSection, FitRow, HealthSection, MemberRow, Meta, ModelSection, Plot, Recommendation,
-    ReportInput, Row, RuleRow, Series, VerifySection,
+    AppliedSection, FeedforwardSection, FitRow, HealthSection, MemberRow, Meta, ModelSection, Plot,
+    Recommendation, ReportInput, Row, RuleRow, Series, VerifySection,
 };
 use crate::analysis::{
     Candidate, ModelResult, TuneChoice, TuneJob, TuneResult, describe_gains, describe_model,
     ident_warning, kind_name, members, run_tune,
 };
+use crate::feedforward::FeedforwardResult;
 use crate::fmt::{duration, num};
 use crate::verify::{AppliedRecord, BeforeRecord, VerifyOutput};
 use lt_core::config::{ControllerIdentity, LoopConfig, LoopLink, LoopMode};
@@ -42,6 +43,8 @@ pub struct Parts<'a> {
     pub applied: Option<&'a AppliedRecord>,
     /// The verification.
     pub verify: Option<&'a VerifyOutput>,
+    /// The feedforward recommendation.
+    pub feedforward: Option<&'a FeedforwardResult>,
     /// The engineer's notes.
     pub notes: String,
 }
@@ -497,6 +500,106 @@ fn verify_section(v: &VerifyOutput) -> VerifySection {
     }
 }
 
+fn feedforward_section(f: &FeedforwardResult) -> FeedforwardSection {
+    let d = &f.design;
+    let dt = f.what_if.cases.first().map_or(0.5, |c| c.run.run.dt.get());
+    let ts = f.what_if.t_step.get();
+    let axis = |n: usize| -> Vec<f64> { (0..n).map(|i| i as f64 * dt - ts).collect() };
+    let mut series = Vec::new();
+    for c in &f.what_if.cases {
+        let name = if c.fraction == 0.0 {
+            "PV, no feedforward".to_string()
+        } else {
+            format!("PV, feedforward at {:.0} % of the gain", 100.0 * c.fraction)
+        };
+        series.push(Series::new(name, &axis(c.run.run.pv.len()), &c.run.run.pv));
+    }
+    let plot = Plot {
+        title: "Step in the measured disturbance, on the model".into(),
+        x_label: "Time from the step (s)".into(),
+        y_label: "% of PV span".into(),
+        series,
+    };
+    let n = f.gd.residual.len();
+    let x: Vec<f64> = (0..n).map(|i| i as f64 * f.dt.get()).collect();
+    let fit_plot = Plot {
+        title: "Disturbance model on the recorded data".into(),
+        x_label: "Time from the start of the window (s)".into(),
+        y_label: "% of PV span".into(),
+        series: vec![
+            Series::new("PV not explained by the CV", &x, &f.gd.residual),
+            Series::new("Fitted disturbance model", &x, &f.gd.fit.fitted),
+        ],
+    };
+    let mut model = interval_text(&f.gd.fit);
+    if let Some(r) = model.first_mut() {
+        r.label = "Disturbance model".into();
+    }
+    let design = vec![
+        Row::new(
+            "Gain Kff",
+            format!(
+                "{} % of CV span per % of DV span = {} {} per {}",
+                num(d.gain.get()),
+                num(f.gain_eu),
+                f.cv_unit,
+                f.dv_unit
+            ),
+        ),
+        Row::new(
+            "Gain to start with",
+            format!(
+                "{} {} per {} (a fraction of the computed gain; a judgement value)",
+                num(f.start_gain_eu),
+                f.cv_unit,
+                f.dv_unit
+            ),
+        ),
+        Row::new("Lead", duration(d.lead.get())),
+        Row::new("Lag", duration(d.lag.get())),
+        Row::new(
+            "Dead time",
+            if d.delay.get() > 0.0 {
+                duration(d.delay.get())
+            } else {
+                "none".into()
+            },
+        ),
+    ];
+    let what_if = f
+        .what_if
+        .cases
+        .iter()
+        .map(|c| {
+            let label = if c.fraction == 0.0 {
+                "No feedforward".to_string()
+            } else {
+                format!("Feedforward at {:.0} % of the gain", 100.0 * c.fraction)
+            };
+            Row::new(
+                label,
+                format!(
+                    "peak deviation {} % of span, IAE {} %·s, valve travel {} %",
+                    num(c.peak_deviation.get()),
+                    num(c.iae),
+                    num(c.input_travel.get())
+                ),
+            )
+        })
+        .collect();
+    FeedforwardSection {
+        dv: f.dv_name.clone(),
+        confidence: f.confidence.label().into(),
+        model,
+        design,
+        warnings: f.warnings.clone(),
+        steps: f.steps.clone(),
+        what_if,
+        plot: Some(plot),
+        fit_plot: Some(fit_plot),
+    }
+}
+
 fn caveats(p: &Parts, report: &ReportInput) -> Vec<String> {
     let mut c: Vec<String> = Vec::new();
     let mut add = |s: String| {
@@ -563,6 +666,18 @@ fn caveats(p: &Parts, report: &ReportInput) -> Vec<String> {
                 .into(),
         );
     }
+    if report.feedforward.is_some() {
+        add(
+            "Feedforward: the lead/lag limit and the starting fraction of the gain are judgement values, not from a reference, and the design formula has not been checked against a worked example from the book (docs/VERIFY.md)."
+                .into(),
+        );
+        if p.config.kind == lt_core::config::LoopKind::Ppid {
+            add(
+                "Feedforward: how a PPID scales Inp_FF when the CV span does not start at 0 is not settled in the manual (VERIFY PPID-29)."
+                    .into(),
+            );
+        }
+    }
     add("Advisory only. The engineer decides and applies every change in Studio 5000; LoopAdvisor never writes to a controller.".into());
     c
 }
@@ -590,6 +705,7 @@ pub fn build(p: &Parts) -> ReportInput {
         recommendation: None,
         applied: None,
         verify: p.verify.map(verify_section),
+        feedforward: p.feedforward.map(feedforward_section),
         caveats: Vec::new(),
         notes: p.notes.clone(),
     };
@@ -665,6 +781,8 @@ pub struct Job {
     pub applied: Option<AppliedRecord>,
     /// Verification.
     pub verify: Option<VerifyOutput>,
+    /// The feedforward recommendation.
+    pub feedforward: Option<FeedforwardResult>,
     /// Engineer notes.
     pub notes: String,
     /// The data window for the CSV and workbook.
@@ -691,6 +809,7 @@ impl Job {
             before: self.before.as_ref(),
             applied: self.applied.as_ref(),
             verify: self.verify.as_ref(),
+            feedforward: self.feedforward.as_ref(),
             notes: self.notes.clone(),
         });
         super::write_report(&self.dir, &self.base, &input, &self.data, self.xlsx)

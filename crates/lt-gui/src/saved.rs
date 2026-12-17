@@ -8,6 +8,7 @@
 
 use crate::analysis::{Method, Structure};
 use crate::app::{ChoiceKind, LoopState, ModelChoice};
+use lt_core::config::SignalId;
 use lt_diag::step_test::TestKind;
 use lt_ident::fit::ModelKind;
 use lt_report::analysis_file::{LoopAnalysis, SavedModel};
@@ -99,6 +100,7 @@ pub fn save(st: &LoopState) -> LoopAnalysis {
         model: st.model.as_ref().map(|m| SavedModel {
             model: m.model,
             source: m.source.clone(),
+            window: m.window,
         }),
         y0: st.y0,
         u0: st.u0,
@@ -115,6 +117,9 @@ pub fn save(st: &LoopState) -> LoopAnalysis {
         before: st.before.clone(),
         applied: st.applied,
         notes: st.notes.clone(),
+        ff_dv: st.ff_dv.as_ref().map(ToString::to_string),
+        ff_span: st.ff_span,
+        ff_unit: st.ff_unit.clone(),
     }
 }
 
@@ -127,6 +132,7 @@ pub fn restore(st: &mut LoopState, a: &LoopAnalysis) {
     st.model = a.model.as_ref().map(|m| ModelChoice {
         model: m.model,
         source: m.source.clone(),
+        window: m.window,
     });
     st.y0 = a.y0;
     st.u0 = a.u0;
@@ -145,6 +151,9 @@ pub fn restore(st: &mut LoopState, a: &LoopAnalysis) {
     st.before = a.before.clone();
     st.applied = a.applied;
     st.notes = a.notes.clone();
+    st.ff_dv = a.ff_dv.as_deref().and_then(SignalId::parse);
+    st.ff_span = a.ff_span;
+    st.ff_unit = a.ff_unit.clone();
     // Anything computed from the old state is stale.
     st.tune = None;
     st.tune_error = None;
@@ -152,6 +161,9 @@ pub fn restore(st: &mut LoopState, a: &LoopAnalysis) {
     st.verify = None;
     st.verify_error = None;
     st.verify_pending = None;
+    st.ff = None;
+    st.ff_error = None;
+    st.ff_pending = None;
 }
 
 #[cfg(test)]
@@ -196,6 +208,7 @@ mod tests {
                 theta: Seconds::new(3.0),
             },
             source: "FOPDT identified in closed loop".into(),
+            window: Some((10.0, 500.0)),
         });
         a.choice = ChoiceKind::Rule;
         a.rule = Rule::SimcPi;
@@ -207,6 +220,9 @@ mod tests {
         a.armed_at = Some(33.0);
         a.step_at = Some((120.0, "setpoint step".into()));
         a.notes = "checked with the operator".into();
+        a.ff_dv = SignalId::parse("FIC100.dv");
+        a.ff_span = [10.0, 250.0];
+        a.ff_unit = "m3/h".into();
         let saved = save(&a);
         let text = serde_json::to_string(&saved).unwrap();
         let back: LoopAnalysis = serde_json::from_str(&text).unwrap();
@@ -216,6 +232,7 @@ mod tests {
         assert_eq!(b.method, a.method);
         assert_eq!(b.structure, a.structure);
         assert_eq!(b.model, a.model);
+        assert_eq!(b.model.as_ref().unwrap().window, Some((10.0, 500.0)));
         assert_eq!(b.choice, ChoiceKind::Rule);
         assert_eq!(b.rule, Rule::SimcPi);
         assert_eq!(b.lambda, Some(7.5));
@@ -225,6 +242,30 @@ mod tests {
         assert_eq!(b.safe, a.safe);
         assert_eq!(b.step_at, a.step_at);
         assert_eq!(b.notes, a.notes);
+        assert_eq!(b.ff_dv, a.ff_dv);
+        assert_eq!(b.ff_span, [10.0, 250.0]);
+        assert_eq!(b.ff_unit, "m3/h");
+    }
+
+    #[test]
+    fn an_analysis_file_from_before_feedforward_still_loads() {
+        // The file an M5 build wrote has no feedforward keys.
+        let old = r#"{"window":[0.0,500.0],"method":"auto","structure":"auto","y0":40.0,"u0":45.0,"notes":"kept"}"#;
+        let a: LoopAnalysis = serde_json::from_str(old).unwrap();
+        let mut st = LoopState::new(&cfg());
+        restore(&mut st, &a);
+        assert_eq!(st.window, Some((0.0, 500.0)));
+        assert_eq!(st.notes, "kept");
+        assert_eq!(st.ff_dv, None);
+        assert_eq!(st.ff_span, [0.0, 100.0]);
+    }
+
+    #[test]
+    fn restoring_clears_a_stale_feedforward() {
+        let mut st = LoopState::new(&cfg());
+        st.ff_error = Some("old".into());
+        restore(&mut st, &LoopAnalysis::default());
+        assert!(st.ff.is_none() && st.ff_error.is_none() && st.ff_pending.is_none());
     }
 
     #[test]

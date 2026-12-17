@@ -8,6 +8,7 @@ pub mod complex;
 pub mod controller;
 pub mod disturbance;
 pub mod error;
+pub mod feedforward;
 pub mod fopdt;
 pub mod linalg;
 pub mod logix;

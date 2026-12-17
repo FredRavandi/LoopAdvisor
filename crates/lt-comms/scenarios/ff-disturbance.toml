@@ -1,0 +1,36 @@
+# Feedforward (M6a): a flow loop with a measured disturbance that reaches the PV
+# through its own, faster path. The loop has no feedforward; the advisor
+# identifies the disturbance path from the recorded DV and recommends one.
+title = "Measured disturbance (feedforward)"
+description = "A flow loop (FOPDT, K 1.0, tau 10 s, theta 2 s) under PPID with a gentle PI. Setpoint steps in the first 15 minutes let the Model tab identify the process. From 20 minutes on, a measured disturbance (the signal FIC210.dv) reaches the PV through its own path (K 0.8, tau 6 s, theta 3 s) and steps every 10 minutes. Used to test the feedforward advisor: the ideal feedforward has gain -0.8, lead 10 s, lag 6 s and dead time 1 s."
+period_s = 0.5
+seed = 210
+
+[[loops]]
+id = "FIC210"
+description = "Flow loop with a measured disturbance"
+instruction = "ppid"
+pv_span = [0.0, 100.0]
+pv_unit = "m3/h"
+process = { kind = "fopdt", k = 1.0, tau_s = 10.0, theta_s = 2.0 }
+gains = { form = "independent", p = 0.8, i_per_min = 4.0, d_min = 0.0 }
+initial = { sp = 50.0, cv = 50.0 }
+events = [
+  { at_s = 100.0, sp = 55.0 },
+  { at_s = 400.0, sp = 50.0 },
+  { at_s = 700.0, sp = 55.0 },
+  { at_s = 1000.0, sp = 50.0 },
+]
+measurement = { noise_sd_pct = 0.1, noise_tau_s = 0.5 }
+
+[loops.dv]
+operating_pct = 40.0
+process = { kind = "fopdt", k = 0.8, tau_s = 6.0, theta_s = 3.0 }
+signal = [
+  { kind = "step", at_s = 1200.0, size_pct = 10.0 },
+  { kind = "step", at_s = 1800.0, size_pct = -15.0 },
+  { kind = "step", at_s = 2400.0, size_pct = 8.0 },
+  { kind = "step", at_s = 3000.0, size_pct = -10.0 },
+  { kind = "step", at_s = 3600.0, size_pct = 12.0 },
+]
+measurement = { noise_sd_pct = 0.1 }

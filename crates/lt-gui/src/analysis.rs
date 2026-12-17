@@ -1,16 +1,18 @@
-//! Analysis workers: model identification, tuning, loop-health diagnostics
-//! and verification run off the UI thread.
+//! Analysis workers: model identification, tuning, loop-health diagnostics,
+//! verification and feedforward design run off the UI thread.
 //!
-//! Four threads, one for identification (seconds), one for tuning
-//! (milliseconds), one for diagnostics (about a second) and one for
-//! verification (under a second), so a long job never delays a tuning
-//! update. Each thread keeps only the newest job when several are queued; the UI tags every job
+//! Five threads, one for identification (seconds), one for tuning
+//! (milliseconds), one for diagnostics (about a second), one for
+//! verification (under a second) and one for feedforward (about a
+//! second), so a long job never delays a tuning update. Each thread keeps only the newest job when several are queued; the UI tags every job
 //! with an id and ignores results whose id is no longer current, so there
 //! is no need to cancel a running fit (decision D-022).
 
 use crate::worker::Wake;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use lt_report::analysis::*;
+use lt_report::feedforward::run_feedforward;
+pub use lt_report::feedforward::{FeedforwardJob, FeedforwardResult};
 use lt_report::verify::run_verify;
 pub use lt_report::verify::{VerifyJob, VerifyOutput};
 use std::panic::AssertUnwindSafe;
@@ -26,6 +28,8 @@ pub enum AnalysisEvent {
     Health(Result<Box<HealthResult>, (u64, String)>),
     /// Verification finished.
     Verify(Result<Box<VerifyOutput>, (u64, String)>),
+    /// Feedforward design finished.
+    Feedforward(Result<Box<FeedforwardResult>, (u64, String)>),
 }
 
 /// The UI's side of the analysis workers.
@@ -35,6 +39,7 @@ pub struct Analysis {
     tune: Sender<TuneJob>,
     diag: Sender<DiagJob>,
     verify: Sender<VerifyJob>,
+    ff: Sender<FeedforwardJob>,
     /// Results.
     pub rx: Receiver<AnalysisEvent>,
 }
@@ -58,6 +63,11 @@ impl Analysis {
     /// Queues a verification (replacing any queued one).
     pub fn verify(&self, job: VerifyJob) {
         let _ = self.verify.send(job);
+    }
+
+    /// Queues a feedforward design (replacing any queued one).
+    pub fn feedforward(&self, job: FeedforwardJob) {
+        let _ = self.ff.send(job);
     }
 }
 
@@ -97,6 +107,7 @@ pub fn spawn(wake: Wake) -> Result<Analysis, String> {
     let (tune_tx, tune_rx) = unbounded::<TuneJob>();
     let (diag_tx, diag_rx) = unbounded::<DiagJob>();
     let (verify_tx, verify_rx) = unbounded::<VerifyJob>();
+    let (ff_tx, ff_rx) = unbounded::<FeedforwardJob>();
     let (out_tx, out_rx) = unbounded::<AnalysisEvent>();
     worker(
         "ident-worker",
@@ -126,6 +137,15 @@ pub fn spawn(wake: Wake) -> Result<Analysis, String> {
         |id, e| AnalysisEvent::Verify(Err((id, e))),
     )?;
     worker(
+        "ff-worker",
+        ff_rx,
+        out_tx.clone(),
+        wake.clone(),
+        |j| AnalysisEvent::Feedforward(run_feedforward(&j).map(Box::new).map_err(|e| (j.id, e))),
+        |j| j.id,
+        |id, e| AnalysisEvent::Feedforward(Err((id, e))),
+    )?;
+    worker(
         "tune-worker",
         tune_rx,
         out_tx,
@@ -139,6 +159,7 @@ pub fn spawn(wake: Wake) -> Result<Analysis, String> {
         tune: tune_tx,
         diag: diag_tx,
         verify: verify_tx,
+        ff: ff_tx,
         rx: out_rx,
     })
 }

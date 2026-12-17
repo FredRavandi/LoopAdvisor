@@ -7,6 +7,7 @@
 
 pub mod envelope;
 pub mod error;
+pub mod feedforward;
 pub mod ideal;
 pub mod level;
 pub mod logix;

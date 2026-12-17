@@ -20,6 +20,8 @@ pub enum StartTab {
     Verify,
     /// Report.
     Report,
+    /// The feedforward view of the Tune tab.
+    Feedforward,
 }
 
 /// Parsed options.
@@ -74,7 +76,8 @@ Usage: loopadvisor [options]
   --tags KIND:TAG,...    loops for --connect (KIND is PID, PIDE, PPID, P_PIDE)
   --map FILE.toml        tag-map file for --connect
   --no-packing           one tag per request for --connect
-  --tab trend|model|tune|health|test|verify|report   start on this tab
+  --tab trend|model|tune|health|test|verify|report|feedforward
+                         start on this tab
   --software-render      draw with the CPU adapter (WARP) instead of the GPU
   --bench SECONDS        run the frame-time benchmark, write the result, exit
   --screenshot PATH      save a BMP screenshot and exit
@@ -134,6 +137,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                     "test" => StartTab::Test,
                     "verify" => StartTab::Verify,
                     "report" => StartTab::Report,
+                    "feedforward" => StartTab::Feedforward,
                     other => return Err(format!("--tab: unknown tab '{other}'")),
                 }
             }
@@ -200,6 +204,7 @@ mod tests {
         assert!(p("--tab nonsense").is_err());
         assert_eq!(p("--tab verify").unwrap().tab, StartTab::Verify);
         assert_eq!(p("--tab report").unwrap().tab, StartTab::Report);
+        assert_eq!(p("--tab feedforward").unwrap().tab, StartTab::Feedforward);
         assert!(p("--frobnicate").is_err());
         assert!(p("--scenario a --replay b.csv").is_err());
     }

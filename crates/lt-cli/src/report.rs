@@ -2,22 +2,29 @@
 //! simulation scenario or a recorded session (SPEC §16, §17): record the
 //! loop, identify a model from the data before any gain change, tune,
 //! detect a gain change from the configuration reads, verify the response
-//! to the first setpoint step after it, and write the MOC report.
+//! to the first setpoint step after it, and write the MOC report. If the
+//! source has a measured disturbance for the loop (the signal `dv`, in % of
+//! its span), the feedforward advisor runs too.
 
 use anyhow::{Context, Result, anyhow, bail};
+use lt_comms::sim::DV_SIGNAL;
 use lt_comms::{ReadOnlySource, SourceError};
 use lt_core::config::{ControllerIdentity, InstructionGains, LoopConfig, SignalId, SignalKind};
+use lt_core::span::EuSpan;
 use lt_core::units::{Eu, Percent};
 use lt_diag::input::{DiagThresholds, LoopData};
 use lt_diag::verify::VerifyThresholds;
 use lt_report::analysis::{
     IdentJob, Method, Structure, TuneChoice, TuneJob, describe_model, run_identify, run_tune,
 };
+use lt_report::feedforward::{FeedforwardJob, FeedforwardResult, first_move, run_feedforward};
+use lt_report::fmt::{duration, num};
 use lt_report::report::build::{Parts, build, rules_considered, utc_text, windows_user};
 use lt_report::report::{Meta, ReportData, Row, write_report};
 use lt_report::sha256::file_sha256_hex;
 use lt_report::verify::{AppliedRecord, BeforeRecord, HowApplied, VerifyJob, Window, run_verify};
 use lt_tuning::envelope::ModelErrors;
+use lt_tuning::feedforward::FeedforwardOptions;
 use lt_tuning::presets::Speed;
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -47,6 +54,9 @@ struct Recording {
     after: Window,
     /// The gains found after the change and when, if the config changed.
     change: Option<(f64, InstructionGains)>,
+    /// The measured disturbance of the whole record (before and after), in
+    /// its own units, if the source has one for this loop.
+    dv: Option<Vec<f64>>,
 }
 
 fn record(
@@ -70,24 +80,38 @@ fn record(
     };
     let cfg = src.read_loop_config(&id)?;
     let identity = src.identity()?;
-    let mut signals: Vec<SignalId> = [
-        SignalKind::Pv,
-        SignalKind::Sp,
-        SignalKind::Cv,
-        SignalKind::Mode,
-    ]
-    .into_iter()
-    .map(|k| SignalId::new(&id, k))
-    .collect();
-    let first = match src.read_samples(&signals) {
-        Ok(s) => s,
-        Err(SourceError::UnknownSignal(_)) => {
-            signals.pop();
-            src.read_samples(&signals)?
-        }
-        Err(e) => return Err(e.into()),
+    let base: Vec<SignalId> = [SignalKind::Pv, SignalKind::Sp, SignalKind::Cv]
+        .into_iter()
+        .map(|k| SignalId::new(&id, k))
+        .collect();
+    let mode_sig = SignalId::new(&id, SignalKind::Mode);
+    let dv_sig = SignalId::new(&id, SignalKind::Extra(DV_SIGNAL.into()));
+    let with = |extra: &[&SignalId]| -> Vec<SignalId> {
+        base.iter().chain(extra.iter().copied()).cloned().collect()
     };
-    let has_mode = signals.len() == 4;
+    // Ask for the optional signals first; a source without them says so and
+    // the next, shorter list is tried (a refusal does not advance a source).
+    let mut chosen = None;
+    for candidate in [
+        with(&[&mode_sig, &dv_sig]),
+        with(&[&mode_sig]),
+        with(&[&dv_sig]),
+        with(&[]),
+    ] {
+        match src.read_samples(&candidate) {
+            Ok(s) => {
+                chosen = Some((candidate, s));
+                break;
+            }
+            Err(SourceError::UnknownSignal(_)) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let (signals, first) =
+        chosen.ok_or_else(|| anyhow!("the source has no PV, SP and CV for loop '{id}'"))?;
+    let has_mode = signals.contains(&mode_sig);
+    let i_dv = signals.iter().position(|s| *s == dv_sig);
+    let mut dv_all: Vec<f64> = Vec::new();
     let g0 = cfg.controller.map(|c| c.gains);
     let mut change: Option<(f64, InstructionGains)> = None;
     let mut before = Window {
@@ -128,6 +152,9 @@ fn record(
             },
             &s,
         );
+        if let Some(i) = i_dv {
+            dv_all.push(s.values[i].1);
+        }
         k += 1;
         sample = match src.read_samples(&signals) {
             Ok(s) => Some(s),
@@ -141,6 +168,7 @@ fn record(
         before,
         after,
         change,
+        dv: i_dv.map(|_| dv_all),
     })
 }
 
@@ -157,15 +185,35 @@ pub fn run(src: Box<dyn ReadOnlySource>, o: &Options) -> Result<String> {
         );
     }
 
+    // With a measured disturbance, the model is identified from the data
+    // before its first move, so that the disturbance does not bias the fit.
+    let full_t: Vec<f64> = b.t.iter().chain(&rec.after.t).copied().collect();
+    let dv_move = rec.dv.as_deref().and_then(|dv| first_move(&full_t, dv));
+    let mut n_id = b.t.len();
+    let mut ff_note: Option<String> = None;
+    if let Some(t) = dv_move {
+        let n = b.t.iter().take_while(|&&x| x < t - 10.0).count();
+        if n >= 100 {
+            n_id = n;
+        } else {
+            // The model comes from all the data before the gain change, and
+            // the feedforward is left out instead of the whole report.
+            ff_note = Some(format!(
+                "only {n} samples before the disturbance first moved, too few to identify the process model"
+            ));
+        }
+    }
+    let head = |x: &[f64]| x[..n_id].to_vec();
+
     // Model from the data before the change.
     let ident = run_identify(&IdentJob {
         id: 1,
         config: cfg.clone(),
-        t: b.t.clone(),
-        sp: b.sp.clone(),
-        pv: b.pv.clone(),
-        cv: b.cv.clone(),
-        mode: b.mode.clone(),
+        t: head(&b.t),
+        sp: head(&b.sp),
+        pv: head(&b.pv),
+        cv: head(&b.cv),
+        mode: b.mode.as_deref().map(head),
         method: Method::Auto,
         structure: Structure::Auto,
     })
@@ -178,7 +226,7 @@ pub fn run(src: Box<dyn ReadOnlySource>, o: &Options) -> Result<String> {
     // Tuning proposal at the last operating point before the change.
     let tail =
         |x: &[f64]| x[x.len().saturating_sub(10)..].iter().sum::<f64>() / x.len().min(10) as f64;
-    let (y0, u0) = (tail(&b.sp), tail(&b.cv));
+    let (y0, u0) = (tail(&b.sp[..n_id]), tail(&b.cv[..n_id]));
     let job = TuneJob {
         id: 2,
         config: cfg.clone(),
@@ -246,6 +294,46 @@ pub fn run(src: Box<dyn ReadOnlySource>, o: &Options) -> Result<String> {
         None => (None, None, None),
     };
 
+    // Feedforward from the measured disturbance, if the source has one.
+    let ff: Option<FeedforwardResult> = match (&rec.dv, dv_move) {
+        (Some(_), Some(_)) if ff_note.is_some() => None,
+        (Some(dv), Some(_)) => {
+            let join = |a: &[f64], c: &[f64]| -> Vec<f64> { a.iter().chain(c).copied().collect() };
+            match run_feedforward(&FeedforwardJob {
+                id: 4,
+                config: cfg.clone(),
+                model: fit.model,
+                t: full_t.clone(),
+                pv: join(&b.pv, &rec.after.pv),
+                cv: join(&b.cv, &rec.after.cv),
+                dv: dv.clone(),
+                dv_name: format!("{}.{DV_SIGNAL}", cfg.id),
+                dv_span: EuSpan::percent(),
+                dv_unit: Some("%".into()),
+                y0: Percent::new(y0),
+                u0: Percent::new(u0),
+                options: FeedforwardOptions::default(),
+                blocked: loop_health
+                    .gate()
+                    .iter()
+                    .map(|g| g.label().to_owned())
+                    .collect(),
+                model_window: Some((b.t[0], b.t[n_id - 1])),
+            }) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    ff_note = Some(e);
+                    None
+                }
+            }
+        }
+        (Some(_), None) => {
+            ff_note = Some("the measured disturbance never moved".into());
+            None
+        }
+        (None, _) => None,
+    };
+
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| file_sha256_hex(&p).ok());
@@ -275,6 +363,7 @@ pub fn run(src: Box<dyn ReadOnlySource>, o: &Options) -> Result<String> {
         before: before_rec.as_ref(),
         applied: applied.as_ref(),
         verify: vout.as_ref(),
+        feedforward: ff.as_ref(),
         notes: String::new(),
     });
     let data = ReportData {
@@ -303,6 +392,20 @@ pub fn run(src: Box<dyn ReadOnlySource>, o: &Options) -> Result<String> {
         text.push_str("Verification: no setpoint step after the gain change\n");
     } else {
         text.push_str("Verification: no gain change detected\n");
+    }
+    if let Some(r) = &ff {
+        text.push_str(&format!(
+            "Feedforward: gain {} {} per {}, lead {}, lag {}, dead time {} (confidence {})\n",
+            num(r.gain_eu),
+            r.cv_unit,
+            r.dv_unit,
+            duration(r.design.lead.get()),
+            duration(r.design.lag.get()),
+            duration(r.design.delay.get()),
+            r.confidence.label()
+        ));
+    } else if let Some(n) = &ff_note {
+        text.push_str(&format!("Feedforward: not available ({n})\n"));
     }
     for f in out.files() {
         text.push_str(&format!("Wrote {}\n", f.display()));
@@ -357,6 +460,38 @@ mod tests {
         assert!(html.contains("Applied gains") && html.contains("detected from the controller"));
         assert!(html.contains("Test &lt;Engineer&gt;") && !html.contains("<Engineer>"));
         assert!(dir.join("FIC112-report.csv").exists() && dir.join("FIC112-report.xlsx").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_measured_disturbance_gives_a_feedforward_section() {
+        let dir = temp("ff");
+        let src = Box::new(
+            SimSource::deterministic(SimScenario::by_name("ff-disturbance").unwrap()).unwrap(),
+        );
+        let text = run(src, &options(&dir, 3300.0)).unwrap();
+        assert!(text.contains("Feedforward: gain -0."), "{text}");
+        let html = std::fs::read_to_string(dir.join("FIC210-report.html")).unwrap();
+        assert!(
+            html.contains("id=\"feedforward\"") && html.contains("Inp_FF"),
+            "no section"
+        );
+        assert!(html.contains("Advisory only. Verify and apply under site MOC."));
+        assert!(html.contains("Disturbance model on the recorded data"));
+        assert!(dir.join("FIC210-report.xlsx").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_report_without_a_disturbance_has_no_feedforward_section() {
+        let dir = temp("noff");
+        let src = Box::new(
+            SimSource::deterministic(SimScenario::by_name("clean-flow").unwrap()).unwrap(),
+        );
+        let text = run(src, &options(&dir, 3000.0)).unwrap();
+        assert!(!text.contains("Feedforward"), "{text}");
+        let html = std::fs::read_to_string(dir.join("FIC110-report.html")).unwrap();
+        assert!(!html.contains("id=\"feedforward\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

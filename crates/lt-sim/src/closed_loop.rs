@@ -74,7 +74,7 @@ impl Scenario {
         }
     }
 
-    fn sp_at(&self, t: f64) -> f64 {
+    pub(crate) fn sp_at(&self, t: f64) -> f64 {
         let mut sp = self.y0.get();
         for (at, v) in &self.sp_changes {
             if t >= at.get() {

@@ -144,6 +144,37 @@ fn build(input: &ReportInput, data: &ReportData) -> Result<Workbook, XlsxError> 
         }
     }
 
+    // Feedforward.
+    if let Some(f) = &input.feedforward {
+        let ws = wb.add_worksheet().set_name("Feedforward")?;
+        ws.set_column_width(0, 34)?;
+        ws.set_column_width(1, 100)?;
+        let mut row = 0;
+        let head = [
+            Row::new("Measured disturbance", f.dv.as_str()),
+            Row::new("Confidence", f.confidence.as_str()),
+        ];
+        put_rows(ws, &mut row, &head, &bold)?;
+        row += 1;
+        put_rows(ws, &mut row, &f.model, &bold)?;
+        row += 1;
+        put_rows(ws, &mut row, &f.design, &bold)?;
+        row += 1;
+        put_rows(ws, &mut row, &f.what_if, &bold)?;
+        row += 1;
+        for (i, s) in f.steps.iter().enumerate() {
+            ws.write_string_with_format(row, 0, format!("Step {}", i + 1), &bold)?;
+            ws.write_string(row, 1, clip(s))?;
+            row += 1;
+        }
+        row += 1;
+        for w in &f.warnings {
+            ws.write_string_with_format(row, 0, "Warning", &bold)?;
+            ws.write_string(row, 1, clip(w))?;
+            row += 1;
+        }
+    }
+
     // Verification.
     if let Some(v) = &input.verify {
         let ws = wb.add_worksheet().set_name("Verify")?;

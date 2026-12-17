@@ -31,6 +31,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ("Loop health", health),
         ("Model fit", st.ident.is_some()),
         ("Recommendation", st.tune.is_some()),
+        ("Feedforward", st.ff_fresh().is_some()),
         ("Gains applied", st.applied.is_some()),
         (
             "Verification",

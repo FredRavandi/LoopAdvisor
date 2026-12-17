@@ -12,6 +12,9 @@ pub enum IdentError {
     /// The input never moves, so nothing can be identified.
     #[error("the input (CV) does not move")]
     NoExcitation,
+    /// The measured disturbance never moves, so its path cannot be fitted.
+    #[error("the disturbance (DV) does not move")]
+    NoDisturbance,
     /// The optimiser did not find a usable model.
     #[error("identification did not converge")]
     NoConvergence,

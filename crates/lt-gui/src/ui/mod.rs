@@ -3,6 +3,7 @@
 
 mod connect;
 mod dialogs;
+mod feedforward;
 mod health;
 mod help;
 mod model;

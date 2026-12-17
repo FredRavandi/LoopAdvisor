@@ -204,6 +204,29 @@ pub struct VerifySection {
     pub notes: Vec<String>,
 }
 
+/// The feedforward recommendation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FeedforwardSection {
+    /// The measured disturbance and its span.
+    pub dv: String,
+    /// Confidence in the recommendation.
+    pub confidence: String,
+    /// The disturbance model and its fit.
+    pub model: Vec<Row>,
+    /// The designed feedforward.
+    pub design: Vec<Row>,
+    /// Warnings.
+    pub warnings: Vec<String>,
+    /// What to build, step by step.
+    pub steps: Vec<String>,
+    /// The simulated disturbance step with and without feedforward.
+    pub what_if: Vec<Row>,
+    /// PV with and without feedforward.
+    pub plot: Option<Plot>,
+    /// The PV the CV does not explain, with the fitted disturbance model.
+    pub fit_plot: Option<Plot>,
+}
+
 /// Everything a report says.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReportInput {
@@ -229,6 +252,9 @@ pub struct ReportInput {
     pub applied: Option<AppliedSection>,
     /// Verification.
     pub verify: Option<VerifySection>,
+    /// Feedforward from a measured disturbance.
+    #[serde(default)]
+    pub feedforward: Option<FeedforwardSection>,
     /// What is not verified.
     pub caveats: Vec<String>,
     /// The engineer's notes.
